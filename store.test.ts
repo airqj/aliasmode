@@ -19,6 +19,32 @@ ua=Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0 Safari/537.36
 resolution=1680*1050
 ******************`;
 
+test("a profile keeps its WebDriver BiDi port across a relaunch", () => {
+  const store = memStore();
+  const profile = parseExport(SAMPLE).profiles[0]!;
+  store.upsertProfile(profile);
+  expect(store.getBidiPort(profile.id)).toBe(null);
+  store.setBidiPort(profile.id, 15001);
+  expect(store.getBidiPort(profile.id)).toBe(15001);
+  // Stops delete the launch row; the pinned port must outlive it.
+  store.clearLaunch(profile.id);
+  expect(store.getBidiPort(profile.id)).toBe(15001);
+  store.close();
+});
+
+test("bidiPortsExcept lists the ports other profiles own", () => {
+  const store = memStore();
+  const first = parseExport(SAMPLE).profiles[0]!;
+  const second = { ...first, id: "bbbb2222", name: "second" };
+  store.upsertProfile(first);
+  store.upsertProfile(second);
+  store.setBidiPort(first.id, 15001);
+  store.setBidiPort(second.id, 15002);
+  expect([...store.bidiPortsExcept(first.id)]).toEqual([15002]);
+  expect([...store.bidiPortsExcept(second.id)]).toEqual([15001]);
+  store.close();
+});
+
 function memStore(): ProfileStore {
   return new ProfileStore(":memory:");
 }
