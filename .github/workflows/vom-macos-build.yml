@@ -1,0 +1,65 @@
+name: vom macOS build
+
+# Builds the macOS app from whatever is on `vom`, without touching anything the
+# upstream release workflow owns. New file on purpose: a rebase never conflicts
+# with it, and it pins the toolchain this lockfile was generated with.
+on:
+  push:
+    branches: [vom]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vom-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: macOS arm64 app
+    # Only the arch this checkout builds for; the Intel leg stays in the
+    # upstream macos-desktop.yml workflow.
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # Matches the bun that wrote bun.lock, so --frozen-lockfile holds.
+          bun-version: 1.4.5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.89
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install JavaScript dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Stage the sidecar, runtime and agent bundle
+        run: bun run desktop:prepare:macos
+
+      - name: Compile the app
+        run: bunx tauri build --bundles app
+
+      - name: Package the app
+        run: |
+          set -euo pipefail
+          version=$(jq -er '.version' src-tauri/tauri.conf.json)
+          mkdir -p out
+          tar -czf "out/AliasMode_${version}_aarch64.app.tar.gz" \
+            -C src-tauri/target/release/bundle/macos AliasMode.app
+          shasum -a 256 out/*.tar.gz > out/SHA256SUMS-macos.txt
+          cat out/SHA256SUMS-macos.txt
+
+      - name: Upload the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: aliasmode-macos-arm64
+          path: out/
+          retention-days: 14
