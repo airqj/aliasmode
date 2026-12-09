@@ -48,21 +48,31 @@ export function probePortFree(port: number): boolean {
 export interface AllocateOptions {
   start?: number;
   end?: number;
-  /** Ports already handed out by the manager; never reused while live. */
+  /** Ports other profiles already own (including the ones still running); never reused. */
   inUse?: Set<number>;
+  /** A profile's own port from its last launch: taken again whenever it is still available. */
+  preferred?: number;
   /** Injectable for tests. */
   probe?: (port: number) => boolean;
 }
 
-/** Find the first free port in [start, end], or throw if the range is exhausted. */
+/**
+ * Find a free port in [start, end], or throw if the range is exhausted.
+ *
+ * A caller that passes `preferred` gets that exact port back whenever it is inside the range and
+ * free, which is what keeps a profile's port stable across restarts; the scan is only the
+ * first-launch / collision fallback.
+ */
 export function allocatePort(opts: AllocateOptions = {}): number {
   const start = opts.start ?? DEFAULT_START;
   const end = opts.end ?? DEFAULT_END;
   const inUse = opts.inUse ?? new Set<number>();
   const probe = opts.probe ?? probePortFree;
+  const usable = (port: number) =>
+    port >= start && port <= end && !inUse.has(port) && probe(port);
+  if (opts.preferred !== undefined && usable(opts.preferred)) return opts.preferred;
   for (let port = start; port <= end; port++) {
-    if (inUse.has(port)) continue;
-    if (probe(port)) return port;
+    if (usable(port)) return port;
   }
   throw new Error(`No free debug port in range ${start}-${end}`);
 }
