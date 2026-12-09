@@ -303,7 +303,9 @@ export class BrowserLaunchError extends Error {
   override readonly name = "BrowserLaunchError";
 
   constructor(readonly failure: BrowserLaunchFailure, readonly preflightReason?: PreflightReason) {
-    super(`browser_launch/${failure} (failed)`);
+    // The reason is one of our own enum values, so naming it leaks nothing a client cannot already
+    // see, and without it "preflight (failed)" cannot be told apart from a dozen different causes.
+    super(preflightReason ? `browser_launch/${failure}/${preflightReason} (failed)` : `browser_launch/${failure} (failed)`);
   }
 
   get guidance(): string | undefined {
