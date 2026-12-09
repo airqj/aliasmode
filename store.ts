@@ -71,7 +71,8 @@ export class ProfileStore {
         cookies_json TEXT NOT NULL DEFAULT '[]',
         seeded INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL DEFAULT 0,
-        last_open_at INTEGER NOT NULL DEFAULT 0
+        last_open_at INTEGER NOT NULL DEFAULT 0,
+        bidi_port INTEGER NOT NULL DEFAULT 0
       );
     `);
     try {
@@ -82,6 +83,13 @@ export class ProfileStore {
     // Cookies added while the profile was closed. The next launch sets them, then clears them.
     try {
       this.db.exec(`ALTER TABLE profiles ADD COLUMN pending_cookies_json TEXT NOT NULL DEFAULT '[]'`);
+    } catch {
+      /* column already exists */
+    }
+    // The WebDriver BiDi port a profile was given. 0 means "never launched": the launcher picks one
+    // then keeps handing the same port back, so a client's saved address outlives a restart.
+    try {
+      this.db.exec(`ALTER TABLE profiles ADD COLUMN bidi_port INTEGER NOT NULL DEFAULT 0`);
     } catch {
       /* column already exists */
     }
@@ -1065,6 +1073,33 @@ export class ProfileStore {
 
   updateLaunchSessionBaseVersion(profileId: string, version: number): void {
     this.db.query(`UPDATE launches SET session_base_version = ? WHERE profile_id = ?`).run(version, profileId);
+  }
+
+  /**
+   * The WebDriver BiDi port this profile was last given, or null when it never launched.
+   * Lives on the profile (not the launch row) because the launch row is deleted on stop.
+   */
+  getBidiPort(profileId: string): number | null {
+    const row = this.db
+      .query<{ bidi_port: number }, [string]>(`SELECT bidi_port FROM profiles WHERE id = ?`)
+      .get(profileId);
+    const port = row?.bidi_port ?? 0;
+    return Number.isInteger(port) && port > 0 ? port : null;
+  }
+
+  /** Remember a profile's port so the next launch tries it first. */
+  setBidiPort(profileId: string, port: number): void {
+    this.db.query(`UPDATE profiles SET bidi_port = ? WHERE id = ?`).run(port, profileId);
+  }
+
+  /** Ports other profiles already own; a new launch never hands one of these to a different profile. */
+  bidiPortsExcept(profileId: string): Set<number> {
+    return new Set(
+      this.db
+        .query<{ bidi_port: number }, [string]>(`SELECT bidi_port FROM profiles WHERE id <> ? AND bidi_port > 0`)
+        .all(profileId)
+        .map((row) => row.bidi_port),
+    );
   }
 
   getLaunch(profileId: string): LaunchInfo | null {
