@@ -3052,8 +3052,8 @@ async function main() {
 }
 
 export function runCli(): void {
-  main().catch(() => {
-    console.error("[aliasmode] FATAL command failure");
+  main().catch((error) => {
+    console.error(`[aliasmode] FATAL command failure: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
   });
 }
