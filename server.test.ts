@@ -469,6 +469,25 @@ test("Firefox active status gives a Playwright endpoint without exposing the own
   }
 });
 
+test("Firefox start reports the profile's launcher-owned WebDriver BiDi port in AdsPower's shape", async () => {
+  const h = harness();
+  await handleRequest(req("/api/v1/browser/start?user_id=k1d0cd11"), h.launcher, h.store);
+  const launch = h.store.getLaunch("k1d0cd11")!;
+  h.store.recordLaunch({
+    ...launch,
+    engine: "firefox",
+    firefoxOwner: { endpoint: "http://127.0.0.1:1/", token: "private-token", pid: 12, browserPid: 13, generation: "generation" },
+  } as any);
+  h.launcher.certifiedActive = async () => true;
+  // The port lives on the profile, so it outlives the launch row and every restart.
+  h.store.setBidiPort("k1d0cd11", 15999);
+
+  const body = await (await handleRequest(req("/api/v1/browser/active?user_id=k1d0cd11"), h.launcher, h.store)).json();
+  expect(body.data).toMatchObject({ status: "Active", engine: "firefox", debug_port: "15999" });
+  expect(body.data.webSocketUrl).toBe("ws://127.0.0.1:15999/session");
+  expect(body.data.ws.puppeteer).toBe("ws://127.0.0.1:15999/session");
+});
+
 test("Firefox active status stays Active without a URL when its owner does not answer", async () => {
   const h = harness();
   await handleRequest(req("/api/v1/browser/start?user_id=k1d0cd11"), h.launcher, h.store);

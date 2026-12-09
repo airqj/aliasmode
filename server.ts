@@ -15,6 +15,7 @@ import { callFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
 import type { CloudBrowserLifecycle } from "./cloud-browser.ts";
 import type { ProfileStore } from "./store.ts";
 import type { RemoteCoordinator } from "./remote.ts";
+import type { LaunchInfo } from "./types.ts";
 import {
   normalizeProfileIds,
   type LifecycleAdmissionController,
@@ -50,9 +51,10 @@ function firefoxPublicFields() {
 
 /**
  * Firefox has no CDP. Its owner serves a Playwright server on loopback with a secret path,
- * which clients open with `firefox.connect(ws.playwright)` (Playwright 1.58).
+ * which clients open with `firefox.connect(ws.playwright)` (Playwright 1.58); the engine's
+ * WebDriver BiDi port — the launcher-owned, per-profile port — goes out in AdsPower's shape.
  */
-async function firefoxConnectFields(launch: unknown) {
+async function firefoxConnectFields(store: ProfileStore, launch: LaunchInfo | null) {
   // The owner runs one operation at a time, so a long session capture can hold this call;
   // the browser still runs, and the answer then simply carries no URL.
   const owner = isFirefoxLaunch(launch) ? launch.firefoxOwner : null;
@@ -60,9 +62,24 @@ async function firefoxConnectFields(launch: unknown) {
     ? await callFirefoxOwner<{ endpoint?: unknown }>(owner, "playwright-endpoint", {}, { timeoutMs: 15_000 }).catch(() => null)
     : null;
   const endpoint = result?.endpoint;
-  return typeof endpoint === "string" && endpoint
-    ? { ...firefoxPublicFields(), ws: { playwright: endpoint } }
-    : firefoxPublicFields();
+  const playwright = typeof endpoint === "string" && endpoint ? endpoint : "";
+  // The port lives on the profile, not the launch row (which stop deletes), so a client's saved
+  // address survives both a restart and a manager restart.
+  const bidiPort = launch ? store.getBidiPort(launch.profileId) : null;
+  const bidiUrl = bidiPort === null ? null : `ws://127.0.0.1:${bidiPort}/session`;
+  const ws = {
+    ...(playwright ? { playwright } : {}),
+    // `puppeteer` is AdsPower's name for "the endpoint a driver attaches to". Here that endpoint is
+    // WebDriver BiDi, not CDP, so the same URL also goes out as `webSocketUrl` — the name WebDriver
+    // itself gives it — and nothing has to guess what the URL speaks.
+    ...(bidiUrl ? { puppeteer: bidiUrl } : {}),
+  };
+  return {
+    ...firefoxPublicFields(),
+    ...(bidiUrl ? { webSocketUrl: bidiUrl } : {}),
+    ...(Object.keys(ws).length ? { ws } : {}),
+    ...(bidiPort === null ? {} : { debug_port: String(bidiPort) }),
+  };
 }
 
 async function captureFirefoxSession(store: ProfileStore, profileId: string, owner: FirefoxOwner): Promise<void> {
@@ -115,7 +132,7 @@ async function activeResponse(
 
   const launch = store.getLaunch(profileId);
   if (alive && isFirefoxEngine(launch)) {
-    return ok({ status: "Active", lifecycle: "running", ...await firefoxConnectFields(launch) });
+    return ok({ status: "Active", lifecycle: "running", ...await firefoxConnectFields(store, launch) });
   }
   if (alive && launch?.ws) {
     return ok({ status: "Active", lifecycle: "running", ws: { puppeteer: launch.ws, selenium: "" } });
@@ -239,7 +256,7 @@ export async function handleRequest(
       const launchArgs = parseLaunchArgs(searchParams.get("launch_args"));
       const { ws, port, warning } = await launcher.start(userId, launchArgs);
       const warn = warning ? { warning } : {};
-      if (isFirefoxEngine(store.getLaunch(userId)) || ws.startsWith("firefox://")) return ok({ ...await firefoxConnectFields(store.getLaunch(userId)), ...warn });
+      if (isFirefoxEngine(store.getLaunch(userId)) || ws.startsWith("firefox://")) return ok({ ...await firefoxConnectFields(store, store.getLaunch(userId)), ...warn });
       return ok({
         ws: { puppeteer: ws, selenium: "" },
         debug_port: String(port),
@@ -366,7 +383,7 @@ export async function handleRemoteBrowserControl(
     if (pathname === "/api/v1/browser/start") {
       const r = await coord.open(userId, parseLaunchArgs(searchParams.get("launch_args")));
       if (r.ok && r.ws?.startsWith("firefox://")) {
-        return ok({ ...await firefoxConnectFields(store.getLaunch(userId)), ...(r.warning ? { warning: r.warning } : {}) });
+        return ok({ ...await firefoxConnectFields(store, store.getLaunch(userId)), ...(r.warning ? { warning: r.warning } : {}) });
       }
       if (r.ok) {
         return ok({
@@ -410,7 +427,7 @@ export async function handleCloudBrowserControl(
       if (!result.ok) return fail(result.error ?? "open failed");
       if (!result.ws || result.port === undefined) return fail("open returned no browser connection");
       if (result.ws.startsWith("firefox://")) {
-        return ok({ ...await firefoxConnectFields(store.getLaunch(userId)), ...(result.warning ? { warning: result.warning } : {}) });
+        return ok({ ...await firefoxConnectFields(store, store.getLaunch(userId)), ...(result.warning ? { warning: result.warning } : {}) });
       }
       return ok({
         ws: { puppeteer: result.ws, selenium: "" },
