@@ -26,6 +26,23 @@ test("allocatePort skips in-use ports", () => {
   expect(port).toBe(40002);
 });
 
+test("allocatePort keeps a preferred port while it is free", () => {
+  // A profile's own port from its last launch: same port back, so a saved client address still works.
+  const port = allocatePort({ start: 40000, end: 40010, preferred: 40007, probe: () => true });
+  expect(port).toBe(40007);
+});
+
+test("allocatePort drops a preferred port that someone else holds", () => {
+  const inUse = new Set([40007]);
+  const port = allocatePort({ start: 40000, end: 40010, preferred: 40007, inUse, probe: () => true });
+  expect(port).toBe(40000);
+});
+
+test("allocatePort ignores a preferred port outside the range", () => {
+  const port = allocatePort({ start: 40000, end: 40010, preferred: 15001, probe: () => true });
+  expect(port).toBe(40000);
+});
+
 test("allocatePort throws when range is exhausted", () => {
   expect(() => allocatePort({ start: 40000, end: 40002, probe: () => false })).toThrow(/No free debug port/);
 });
