@@ -36,6 +36,7 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
   let launches = 0;
   let receivedConfig: unknown;
   let receivedPrefs: unknown;
+  let receivedArgs: string[] = [];
   let startupPreferences = "";
   let browserExecutable = "/fake/firefox.exe";
   let ownerExecutable = "node";
@@ -68,6 +69,7 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
       reserve: async () => reservation,
       start: async (args, hooks) => {
         launches++;
+        receivedArgs = [...(args.args ?? [])];
         expect(store.getLaunch(profile.id)?.firefoxOwner?.generation).toBe(reservation.generation);
         receivedConfig = args.config;
         receivedPrefs = args.prefs;
@@ -94,7 +96,7 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
   };
   return {
     store, profile: store.getProfile(profile.id)!, options, killed, launcher: new Launcher(options),
-    launches: () => launches, config: () => receivedConfig, prefs: () => receivedPrefs,
+    launches: () => launches, config: () => receivedConfig, prefs: () => receivedPrefs, args: () => receivedArgs,
     startupPreferences: () => startupPreferences, navigated, fontPacks,
     failFontPacks: (error?: Error) => { fontPackFailure = error; },
     setProcessPaths: (browser: string, owner: string) => {
@@ -124,6 +126,32 @@ test("Firefox launches one saved persona and retains ownership across manager re
   expect(f.launches()).toBe(1);
   expect(await restarted.stop(f.profile.id)).toBe(true);
   expect(f.store.getLaunch(f.profile.id)).toBeNull();
+});
+
+test("Firefox opens the launcher-owned WebDriver BiDi port and keeps it across a restart", async () => {
+  const f = fixture();
+  const launcher = new Launcher({ ...f.options, portProbe: () => true });
+  await launcher.start(f.profile.id);
+  const first = f.store.getBidiPort(f.profile.id)!;
+  expect(first).toBeGreaterThanOrEqual(15000);
+  expect(first).toBeLessThanOrEqual(19999);
+  // The engine sees exactly one debug port, and it is the one the launcher allocated.
+  expect(f.args()).toEqual([`--remote-debugging-port=${first}`]);
+  expect(await launcher.stop(f.profile.id)).toBe(true);
+  await launcher.start(f.profile.id);
+  // A client's saved address keeps working: the same profile, the same port, after a restart.
+  expect(f.store.getBidiPort(f.profile.id)).toBe(first);
+  expect(f.args()).toEqual([`--remote-debugging-port=${first}`]);
+});
+
+test("Firefox ignores a caller-chosen debug port and is not refused for it", async () => {
+  const f = fixture();
+  const launcher = new Launcher({ ...f.options, portProbe: () => true });
+  // The port belongs to the launcher: naming one is neither honoured nor treated as a Chromium switch.
+  await launcher.start(f.profile.id, ["--remote-debugging-port=15999", "https://example.com/"]);
+  const own = f.store.getBidiPort(f.profile.id)!;
+  expect(f.args()).toEqual([`--remote-debugging-port=${own}`]);
+  expect(own).not.toBe(15999);
 });
 
 test("Firefox sets cookies added while closed before its first page, and an edit while open waits for the next start", async () => {

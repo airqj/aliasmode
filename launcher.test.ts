@@ -2181,6 +2181,25 @@ test("buildArgs never forwards startup URLs to chromium argv", () => {
   store.close();
 });
 
+test("buildArgs keeps the launcher's own debug port when a caller names one", () => {
+  // Chromium takes the LAST occurrence, so a forwarded --remote-debugging-port would silently become
+  // the port the browser binds while the launch row still records the launcher's.
+  const store = seeded();
+  const f = fleet();
+  const launcher = new Launcher({
+    store,
+    binaryPath: "/fake/cloak",
+    spawn: f.spawn,
+    fetch: f.fetchFn,
+    ensureCookies: async () => ({ injected: true }),
+  });
+  const profile = store.getProfile("k1d0cd11")!;
+  const args = launcher.buildArgs(profile, 9333, "/data", ["--remote-debugging-port=9222", "--no-first-run"]);
+  expect(args.filter((arg) => arg.startsWith("--remote-debugging-port="))).toEqual(["--remote-debugging-port=9333"]);
+  expect(args).toContain("--no-first-run");
+  store.close();
+});
+
 test("buildArgs accepts the fixed Automation runtime flag bundle", () => {
   const store = seeded();
   const f = fleet();

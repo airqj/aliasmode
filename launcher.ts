@@ -415,6 +415,22 @@ export function splitLaunchUrls(launchArgs: string[]): { chromeArgs: string[]; s
   return { chromeArgs, startupUrls };
 }
 
+/**
+ * The debug port (Firefox: the WebDriver BiDi Remote Agent port) belongs to the launcher: it is
+ * allocated per profile, pinned across restarts and returned from /start. A caller that names one
+ * anyway is not an error, but the switch is dropped instead of honoured — a caller-chosen port
+ * would be a port this launcher does not know about (and, on Chromium, would silently win over the
+ * one the launch row records).
+ */
+const DEBUG_PORT_ARG = /^--remote-debugging-port=(\d{2,5})$/;
+
+function isDebugPortArg(arg: string): boolean {
+  const match = DEBUG_PORT_ARG.exec(arg);
+  if (!match) return false;
+  const port = Number(match[1]);
+  return Number.isInteger(port) && port > 0 && port <= 65_535;
+}
+
 const AUTOMATION_RUNTIME_LAUNCH_ARGS = new Set([
   "--disable-background-networking",
   "--disable-default-apps",
@@ -451,7 +467,9 @@ export function validateForwardedLaunchArgs(args: string[]): string[] {
   for (const arg of args) {
     // Any `--<client>-launcher-pid=<pid>` is an inert ownership marker the
     // calling automation reads back from the chrome command line.
-    if (AUTOMATION_RUNTIME_LAUNCH_ARGS.has(arg) || /^--[a-z0-9-]+-launcher-pid=[1-9]\d*$/.test(arg)) accepted.push(arg);
+    // The debug port is accepted here only so an over-eager caller is not refused; it is stripped
+    // from the forwarded args (and never reaches Firefox) because the launcher owns that switch.
+    if (AUTOMATION_RUNTIME_LAUNCH_ARGS.has(arg) || isDebugPortArg(arg) || /^--[a-z0-9-]+-launcher-pid=[1-9]\d*$/.test(arg)) accepted.push(arg);
     else rejected.push(arg);
   }
   if (rejected.length) {
@@ -541,6 +559,10 @@ export interface LauncherOptions {
   dataRoot?: string;
   headless?: boolean;
   portRange?: { start: number; end: number };
+  /** Range for the Firefox WebDriver BiDi ports pinned to each profile. Defaults to 15000-19999,
+   *  which sits below the ephemeral ranges (Linux 32768-60999, macOS 49152+) so the OS cannot
+   *  borrow a profile's port for an outgoing connection. */
+  bidiPortRange?: { start: number; end: number };
   /** Injectable port-bind probe for tests. Defaults to the real bind probe. */
   portProbe?: (port: number) => boolean;
   /** Ephemeral chrome flags forwarded onto every launch (e.g. ownership marker). */
@@ -923,6 +945,7 @@ export class Launcher {
   private dataRoot: string;
   private headless: boolean;
   private portRange: { start: number; end: number };
+  private bidiPortRange: { start: number; end: number };
   private portProbeFn?: (port: number) => boolean;
   private baseArgs: string[];
   private windowWidthScale: number;
@@ -1036,6 +1059,7 @@ export class Launcher {
     this.ensureFirefoxFontPackFn = opts.ensureFirefoxFontPack ?? ((root, pack) => ensureFirefoxFontPack(root, pack));
     this.headless = opts.headless ?? false;
     this.portRange = opts.portRange ?? { start: 9333, end: 9999 };
+    this.bidiPortRange = opts.bidiPortRange ?? { start: 15000, end: 19999 };
     this.portProbeFn = opts.portProbe;
     this.baseArgs = opts.baseArgs ?? [];
     // Clamp to a sane range so a stray config can't produce a 0-size or oversized window.
@@ -1452,7 +1476,9 @@ export class Launcher {
 
   /** The loopback ports this launch's pages must find closed (ports.ts closedLoopbackPorts). */
   private closedLoopbackPorts(relayPort?: number): string {
-    return closedLoopbackPorts({ apiPort: ALIASMODE_PORT, debugPorts: this.portRange, relayPort, autofillPort: this.autofill?.port });
+    return closedLoopbackPorts({
+      apiPort: ALIASMODE_PORT, debugPorts: this.portRange, relayPort, autofillPort: this.autofill?.port,
+    });
   }
 
   /** Where the profile's pages are, from the same proxy exit lookup as its timezone. Nothing without a proxy. */
@@ -1478,7 +1504,9 @@ export class Launcher {
     geolocation?: ProfileGeolocation,
   ): string[] {
     const { chromeArgs } = splitLaunchUrls(launchArgs);
-    const forwardedArgs = validateForwardedLaunchArgs(chromeArgs);
+    // The launcher owns --remote-debugging-port (it passes its own, below): a caller's copy is dropped
+    // rather than allowed to become the last, winning occurrence on the Chrome command line.
+    const forwardedArgs = validateForwardedLaunchArgs(chromeArgs).filter((arg) => !isDebugPortArg(arg));
     // Open the window at a FRACTION of the profile's resolution (default: 65% width,
     // 90% height → a tall, narrow window so the operator can line several profiles up
     // side by side instead of each browser filling the display. This is only the OS
@@ -1918,6 +1946,9 @@ export class Launcher {
     validateForwardedLaunchArgs(chromeArgs);
     let profile = this.store.getProfile(profileId);
     if (!profile) throw new LaunchRefusal("profile_missing", `Unknown profile: ${profileId}`);
+    // The launcher owns the debug port, so a caller's --remote-debugging-port is dropped here rather
+    // than forwarded: each engine is handed the one port this launch allocated for the profile.
+    const forwarded = chromeArgs.filter((arg) => !isDebugPortArg(arg));
     if (profile.proxyError) {
       throw new BrowserLaunchError("preflight", "proxy_invalid");
     }
@@ -1936,7 +1967,8 @@ export class Launcher {
         throw new BrowserLaunchError("preflight", "proxy_https_auth");
       }
       this.assertHostCompatibility(checked);
-      if (profile.engine === "firefox" && chromeArgs.length) throw new BrowserLaunchError("preflight", "firefox_arguments");
+      // A Firefox profile still takes no Chromium switches; a dropped debug port is not one of them.
+      if (profile.engine === "firefox" && forwarded.length) throw new BrowserLaunchError("preflight", "firefox_arguments");
       approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
     } catch (error) {
       return await this.rejectUnsafeExistingLaunch(profileId, "host/persona verification", error);
@@ -2741,6 +2773,21 @@ export class Launcher {
       // The engine shows the label in the native window title and adds the " — " separator itself,
       // so no page script edits document.title.
       const windowLabel = buildWindowLabel(profile.name, profileDisplayNo(profile.customNo, this.store.getSerial(profileId))).replace(/ \u2014 $/, "");
+      // Firefox has no CDP, but its Remote Agent (WebDriver BiDi) binds a loopback port all the
+      // same. The launcher owns that port: it is the profile's address as far as a client is
+      // concerned (server.ts returns it as `debug_port` / `ws.puppeteer`), so it is allocated per
+      // profile and survives a restart. The profile's previous port is taken again whenever it is
+      // still free; only a port another profile has since claimed forces a fresh one, which then
+      // becomes the profile's port from here on.
+      const previousBidiPort = this.store.getBidiPort(profileId);
+      const bidiPort = allocatePort({
+        ...this.bidiPortRange,
+        inUse: this.store.bidiPortsExcept(profileId),
+        ...(previousBidiPort !== null ? { preferred: previousBidiPort } : {}),
+        ...(this.portProbeFn ? { probe: this.portProbeFn } : {}),
+      });
+      if (bidiPort !== previousBidiPort) this.store.setBidiPort(profileId, bidiPort);
+      this.log(`${profileId}: WebDriver BiDi port ${bidiPort}${bidiPort === previousBidiPort ? " (pinned)" : ""}`);
       const running = await this.firefoxRuntime.start({
         profileId, executablePath: binary.path, executableSha256: binary.sha256,
         userDataDir, proxy, headless,
@@ -2751,6 +2798,7 @@ export class Launcher {
           // Firefox outlives its last window on macOS anyway; elsewhere the engine keeps running for this pref.
           ...(opts.keepAliveWithoutWindows && this.hostPlatform !== "darwin" ? { "aliasmode.keepAliveWithoutWindows": true } : {}),
         },
+        args: [`--remote-debugging-port=${bidiPort}`],
         sessionGeneration: `${launch.debugPort}:${launch.startedAt}`,
         timeoutMs: this.cdpReadyTimeoutMs,
       }, {
