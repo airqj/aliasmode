@@ -15,6 +15,10 @@ concurrency:
   group: vom-macos-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  ARCH: aarch64
+  BUNDLE: src-tauri/target/release/bundle
+
 jobs:
   build:
     name: macOS arm64 app
@@ -34,9 +38,16 @@ jobs:
         with:
           toolchain: 1.89
 
+      # Compiling the sidecar and the Tauri shell is the long pole, so the
+      # cargo registry and target dir survive warm runs.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
 
       - name: Install JavaScript dependencies
         run: bun install --frozen-lockfile
@@ -47,14 +58,56 @@ jobs:
       - name: Compile the app
         run: bunx tauri build --bundles app
 
+      # Tauri's own dmg script can stall on DiskArbitration in CI
+      # ("timeout for DiskArbitration expired"). dmgbuild attaches without
+      # Finder and retries the detach; hdiutil makes a plain image if it fails.
+      - name: Make the disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(jq -er .version src-tauri/tauri.conf.json)"
+          mkdir -p "$BUNDLE/dmg"
+          dmg="$BUNDLE/dmg/AliasMode_${version}_${ARCH}.dmg"
+          venv="$RUNNER_TEMP/dmgbuild"
+          if python3 -m venv "$venv" &&
+            "$venv/bin/pip" install --quiet --require-hashes --only-binary :all: -r src-tauri/macos/dmg-requirements.txt &&
+            "$venv/bin/dmgbuild" -s src-tauri/macos/dmg-settings.py \
+              -D app="$BUNDLE/macos/AliasMode.app" -D background=src-tauri/macos/dmg-background.png \
+              AliasMode "$dmg"; then
+            echo "dmgbuild made the styled disk image"
+          else
+            echo "::warning::dmgbuild failed; making a plain disk image"
+            stage="$RUNNER_TEMP/dmg-stage"
+            mkdir -p "$stage"
+            ditto "$BUNDLE/macos/AliasMode.app" "$stage/AliasMode.app"
+            ln -s /Applications "$stage/Applications"
+            for attempt in 1 2 3; do
+              hdiutil create -volname AliasMode -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg" && break
+              [[ "$attempt" == 3 ]] && exit 1
+              sleep 30
+            done
+          fi
+          hdiutil verify "$dmg"
+
+      - name: Verify bundle layout and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$BUNDLE/macos/AliasMode.app"
+          for file in aliasmode aliasmode-sidecar aliasmode-mcp; do
+            test -x "$app/Contents/MacOS/$file"
+          done
+          test -x "$app/Contents/Resources/playwright/node/node"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
       - name: Package the app
         run: |
           set -euo pipefail
           version=$(jq -er '.version' src-tauri/tauri.conf.json)
           mkdir -p out
-          tar -czf "out/AliasMode_${version}_aarch64.app.tar.gz" \
-            -C src-tauri/target/release/bundle/macos AliasMode.app
-          shasum -a 256 out/*.tar.gz > out/SHA256SUMS-macos.txt
+          tar -czf "out/AliasMode_${version}_${ARCH}.app.tar.gz" -C "$BUNDLE/macos" AliasMode.app
+          cp "$BUNDLE/dmg/AliasMode_${version}_${ARCH}.dmg" out/
+          (cd out && shasum -a 256 AliasMode_* > SHA256SUMS-macos.txt)
           cat out/SHA256SUMS-macos.txt
 
       - name: Upload the app
