@@ -5,6 +5,7 @@ import { FIREFOX_RUNTIME_VERSION, firefoxBuildForHost, installFirefox } from "..
 import { installSourceNode } from "../source-runtime.ts";
 import { ALIASMODE_VERSION } from "../version.ts";
 import { compileSidecar, stageAgentRuntime } from "./prepare-windows-bundle.ts";
+import { bundledPythonTarget, prepareBundledPython } from "./prepare-python-runtime.ts";
 
 const BUN_TARGET = "bun-linux-x64-baseline";
 const RUST_TARGET = "x86_64-unknown-linux-gnu";
@@ -17,7 +18,8 @@ export async function prepareLinuxBundle(cwd = process.cwd()): Promise<void> {
   const staging = join(tauri, "target", "desktop-staging");
   const firefoxRoot = join(tauri, "resources", "firefox");
   const playwrightRoot = join(tauri, "resources", "playwright");
-  for (const path of [staging, firefoxRoot, playwrightRoot]) rmSync(path, { recursive: true, force: true });
+  const pythonRoot = join(tauri, "resources", "python");
+  for (const path of [staging, firefoxRoot, playwrightRoot, pythonRoot]) rmSync(path, { recursive: true, force: true });
   for (const path of [staging, join(tauri, "generated"), join(tauri, "binaries"), join(playwrightRoot, "node")]) {
     mkdirSync(path, { recursive: true });
   }
@@ -30,6 +32,11 @@ export async function prepareLinuxBundle(cwd = process.cwd()): Promise<void> {
 
   cpSync(await installSourceNode(staging), join(playwrightRoot, "node", "node"));
   stageAgentRuntime(cwd, playwrightRoot);
+  await prepareBundledPython({
+    target: bundledPythonTarget("linux", "x64"),
+    runtimeRoot: pythonRoot,
+    staging,
+  });
 
   const metadata = {
     firefox: {

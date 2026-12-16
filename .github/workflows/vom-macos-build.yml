@@ -98,6 +98,8 @@ jobs:
             test -x "$app/Contents/MacOS/$file"
           done
           test -x "$app/Contents/Resources/playwright/node/node"
+          test -x "$app/Contents/Resources/python/bin/python3.12"
+          "$app/Contents/Resources/python/bin/python3.12" -I -B -X utf8 -c 'import ruyipage; from ruyipage._fingerprint import builder; print("bundled ruyipage", ruyipage.__version__)'
           codesign --verify --deep --strict --verbose=2 "$app"
 
       - name: Package the app

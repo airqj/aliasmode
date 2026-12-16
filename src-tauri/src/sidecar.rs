@@ -3,7 +3,7 @@ use reqwest::{redirect::Policy, Client};
 use serde::Deserialize;
 use std::{
     ffi::OsString,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -275,8 +275,19 @@ async fn wait_for_health(port: u16, nonce: &str, root: &Path) -> Result<(), Stri
     }
 }
 
+fn bundled_python_path(app: &AppHandle) -> Option<PathBuf> {
+    let resource_dir = app.path().resource_dir().ok()?;
+    let executable = if cfg!(windows) {
+        resource_dir.join("python").join("python.exe")
+    } else {
+        resource_dir.join("python").join("bin").join("python3.12")
+    };
+    let executable = crate::cli_compatible_windows_path(&executable);
+    executable.is_file().then_some(executable)
+}
+
 fn scrubbed_sidecar_command(app: &AppHandle) -> Result<Command, String> {
-    Ok(app
+    let mut command = app
         .shell()
         .sidecar("aliasmode-sidecar")
         .map_err(|error| error.to_string())?
@@ -286,7 +297,13 @@ fn scrubbed_sidecar_command(app: &AppHandle) -> Result<Command, String> {
         .env("ALIASMODE_DEVICE_CREDENTIAL", "")
         .env("ALIASMODE_QUEUE_ENCRYPTION_KEY", "")
         .env("HUB_URL", "")
-        .env("HUB_PASSWORD", ""))
+        .env("HUB_PASSWORD", "");
+    // The installed app carries its own CPython + ruyipage. RUYIPAGE_PYTHON_PATH still wins
+    // in the sidecar when a developer or user explicitly sets it.
+    if let Some(python) = bundled_python_path(app) {
+        command = command.env("ALIASMODE_BUNDLED_PYTHON_PATH", python);
+    }
+    Ok(command)
 }
 
 fn import_command_args(

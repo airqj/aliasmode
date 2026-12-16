@@ -22,7 +22,8 @@
     "externalBin": ["binaries/aliasmode-sidecar"],
     "resources": {
       "resources/firefox/": "firefox/",
-      "resources/playwright/": "playwright/"
+      "resources/playwright/": "playwright/",
+      "resources/python/": "python/"
     },
     "windows": {
       "webviewInstallMode": {

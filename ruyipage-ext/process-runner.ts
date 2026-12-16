@@ -112,9 +112,11 @@ export function resolveRuyipageFirefoxBinary(env: NodeJS.ProcessEnv = process.en
   );
 }
 
-function findPython(env: NodeJS.ProcessEnv): string | null {
+export function findPython(env: NodeJS.ProcessEnv): string | null {
   const explicit = (env.RUYIPAGE_PYTHON_PATH ?? "").trim();
   if (explicit && existsSync(explicit)) return explicit;
+  const bundled = (env.ALIASMODE_BUNDLED_PYTHON_PATH ?? "").trim();
+  if (bundled && existsSync(bundled)) return bundled;
   const venv = join(import.meta.dir, "..", "..", "crawler", ".venv", "bin", "python");
   if (existsSync(venv)) return venv;
   const winVenv = join(import.meta.dir, "..", "..", "crawler", ".venv", "Scripts", "python.exe");
@@ -265,11 +267,13 @@ export async function generateRuyipageFpfileViaPython(a: {
     firefoxMajor: a.firefoxMajor,
     hasProxy: Boolean(a.proxy),
   };
-  const proc = Bun.spawn([python, "-c", PYTHON_FP_SCRIPT], {
+  // Isolated mode ignores PYTHONPATH/PYTHONHOME/user site-packages so the bundled
+  // interpreter only sees its own stdlib and ruyipage; -X utf8 keeps JSON UTF-8 everywhere.
+  const proc = Bun.spawn([python, "-I", "-B", "-X", "utf8", "-c", PYTHON_FP_SCRIPT], {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+    env: { ...process.env },
   });
   proc.stdin.write(JSON.stringify(payload));
   proc.stdin.end();

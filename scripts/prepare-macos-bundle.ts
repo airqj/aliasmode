@@ -6,6 +6,7 @@ import { FIREFOX_RUNTIME_VERSION, firefoxBuildForHost, installFirefox } from "..
 import { installSourceNode } from "../source-runtime.ts";
 import { ALIASMODE_VERSION } from "../version.ts";
 import { compileSidecar, stageAgentRuntime } from "./prepare-windows-bundle.ts";
+import { bundledPythonTarget, prepareBundledPython } from "./prepare-python-runtime.ts";
 
 async function run(command: string[]): Promise<void> {
   const child = Bun.spawn(command, { stdout: "inherit", stderr: "inherit" });
@@ -24,7 +25,8 @@ export async function prepareMacosBundle(cwd = process.cwd()): Promise<void> {
   const staging = join(tauri, "target", "desktop-staging");
   const firefoxRoot = join(tauri, "resources", "firefox");
   const playwrightRoot = join(tauri, "resources", "playwright");
-  for (const path of [staging, firefoxRoot, playwrightRoot]) rmSync(path, { recursive: true, force: true });
+  const pythonRoot = join(tauri, "resources", "python");
+  for (const path of [staging, firefoxRoot, playwrightRoot, pythonRoot]) rmSync(path, { recursive: true, force: true });
   for (const path of [staging, join(tauri, "generated"), join(tauri, "binaries"), join(playwrightRoot, "node")]) {
     mkdirSync(path, { recursive: true });
   }
@@ -41,6 +43,11 @@ export async function prepareMacosBundle(cwd = process.cwd()): Promise<void> {
 
   cpSync(await installSourceNode(staging), join(playwrightRoot, "node", "node"));
   stageAgentRuntime(cwd, playwrightRoot);
+  await prepareBundledPython({
+    target: bundledPythonTarget("darwin", process.arch),
+    runtimeRoot: pythonRoot,
+    staging,
+  });
 
   const metadata = {
     firefox: {

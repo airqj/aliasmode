@@ -1,0 +1,8 @@
+# Pinned Python packages installed into the bundled CPython runtime.
+# Keep these versions aligned with crawler/pyproject.toml (ruyipage[async]) and crawler/uv.lock.
+ruyipage[async]==1.2.83
+websocket-client==1.9.2
+lxml==6.2.1
+cssselect==1.6.0
+greenlet==3.5.6
+websockets==17.1

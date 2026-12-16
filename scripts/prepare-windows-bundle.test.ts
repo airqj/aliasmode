@@ -134,6 +134,7 @@ test("Windows bundle preparation packages owned Firefox with verified hashes and
   const staging = join(cwd, "src-tauri", "target", "desktop-staging");
   mkdirSync(staging, { recursive: true });
   writeFileSync(join(staging, "stale"), "remove");
+  const pythonRoots: string[] = [];
   try {
     const metadata = await prepareWindowsBundle({
       cwd,
@@ -144,6 +145,11 @@ test("Windows bundle preparation packages owned Firefox with verified hashes and
       installNode: async (root) => {
         mkdirSync(join(root, "node"), { recursive: true });
         writeFileSync(join(root, "node", "node.exe"), "node");
+      },
+      installPython: async (root) => {
+        pythonRoots.push(root);
+        mkdirSync(root, { recursive: true });
+        writeFileSync(join(root, "python.exe"), "python");
       },
     });
 
@@ -160,8 +166,10 @@ test("Windows bundle preparation packages owned Firefox with verified hashes and
     expect(existsSync(join(cwd, "src-tauri", "resources", "cloakbrowser"))).toBe(false);
     expect(readFileSync(join(cwd, "src-tauri", "resources", "firefox", "firefox", "aliasmode.exe"), "utf8")).toBe("owned-firefox");
     expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "node", "node.exe"), "utf8")).toBe("node");
-    // Python scripts download their runtime on first use; the bundle carries no Python.
+    // Python scripts download their runtime on first use; ruyipage's Python is bundled separately.
     expect(existsSync(join(cwd, "src-tauri", "resources", "playwright", "python"))).toBe(false);
+    expect(pythonRoots).toEqual([join(cwd, "src-tauri", "resources", "python")]);
+    expect(readFileSync(join(cwd, "src-tauri", "resources", "python", "python.exe"), "utf8")).toBe("python");
     expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "agent", "script-runner.mjs"), "utf8")).toBe("script-runner.mjs");
     expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "agent", "script-runner.py"), "utf8")).toBe("script-runner.py");
     expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "worker.mjs"), "utf8")).toBe("worker");

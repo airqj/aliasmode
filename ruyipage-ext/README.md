@@ -15,7 +15,7 @@
 ## 环境变量
 
 - `RUYIPAGE_FIREFOX_BINARY_PATH`：Firefox 161 可执行文件；未设置时只读兜底旧 BES `settings.json` 的 `firefox_browser_path`。
-- `RUYIPAGE_PYTHON_PATH`：生成 fpfile 的 Python；未设置时按 `crawler/.venv/bin/python` → `python3` 查找。
+- `RUYIPAGE_PYTHON_PATH`：生成 fpfile 的 Python；未设置或无效时依次尝试 `ALIASMODE_BUNDLED_PYTHON_PATH`（安装包内置 CPython 3.12.8 + ruyipage 1.2.83，桌面壳启动 sidecar 时自动设置）→ `crawler/.venv/bin/python` → `python3`。
 - `RUYIPAGE_BIDI_READY_TIMEOUT_MS`：BiDi 端口就绪等待上限，默认 `60000`。
 
 ## 红线

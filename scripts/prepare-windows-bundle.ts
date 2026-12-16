@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { extractZipTo } from "../unzip.ts";
+import { bundledPythonTarget, prepareBundledPython } from "./prepare-python-runtime.ts";
 import { ALIASMODE_VERSION } from "../version.ts";
 
 export const NODE_WINDOWS_X64_VERSION = "22.23.2";
@@ -48,6 +49,7 @@ export interface PrepareWindowsBundleOptions {
   downloadNode?: () => Promise<Uint8Array>;
   installNode?: (playwrightRoot: string) => Promise<void>;
   firefoxArchive?: FirefoxArchive;
+  installPython?: (runtimeRoot: string) => Promise<void>;
 }
 
 async function sha256File(path: string): Promise<string> {
@@ -196,7 +198,9 @@ function copyRuntimePackage(
   }
   const destination = packageDirectory(destinationRoot, name);
   mkdirSync(dirname(destination), { recursive: true });
-  cpSync(source, destination, { recursive: true });
+  // Dereference package symlinks (npm .bin shims): absolute links rewritten by cpSync
+  // would point at the build machine and break Tauri's resource check or the installed app.
+  cpSync(source, destination, { recursive: true, dereference: true });
   copied.add(name);
   for (const dependency of Object.keys(manifest.dependencies ?? {})) {
     if (statSync(join(source, "node_modules", ...dependency.split("/")), { throwIfNoEntry: false })?.isDirectory()) {
@@ -251,11 +255,13 @@ export async function prepareWindowsBundle(
   const staging = join(tauri, "target", "desktop-staging");
   const firefoxRoot = join(resources, "firefox");
   const playwrightRoot = join(resources, "playwright");
+  const pythonRoot = join(resources, "python");
   const sidecar = join(binaries, "aliasmode-sidecar-x86_64-pc-windows-msvc.exe");
 
   rmSync(staging, { recursive: true, force: true });
   rmSync(firefoxRoot, { recursive: true, force: true });
   rmSync(playwrightRoot, { recursive: true, force: true });
+  rmSync(pythonRoot, { recursive: true, force: true });
   mkdirSync(staging, { recursive: true });
   mkdirSync(generated, { recursive: true });
   mkdirSync(binaries, { recursive: true });
@@ -290,6 +296,12 @@ export async function prepareWindowsBundle(
   }
   if (!statSync(join(playwrightRoot, "node", "node.exe")).isFile()) throw new Error("official Node runtime is incomplete");
   stageAgentRuntime(cwd, playwrightRoot);
+
+  await (options.installPython ?? ((root) => prepareBundledPython({
+    target: bundledPythonTarget("win32", "x64"),
+    runtimeRoot: root,
+    staging,
+  })))(pythonRoot);
 
   const metadata: PreparedBrowserMetadata = { firefox };
   writeFileSync(join(generated, "browser.json"), `${JSON.stringify(metadata, null, 2)}\n`, "utf8");

@@ -9,6 +9,7 @@ src-tauri/binaries/
 src-tauri/resources/cloakbrowser/
 src-tauri/resources/firefox/
 src-tauri/resources/playwright/
+src-tauri/resources/python/
 src-tauri/resources/firefox/
 *.msi
 *.exe

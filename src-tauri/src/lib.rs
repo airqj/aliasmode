@@ -606,6 +606,14 @@ pub fn run() {
             let resource_dir = app.path().resource_dir()?;
             let mut firefox = browser::verify_firefox_resource(&resource_dir).map_err(boxed)?;
             firefox.executable = cli_compatible_windows_path(&firefox.executable);
+            let bundled_python = if cfg!(windows) {
+                resource_dir.join("python").join("python.exe")
+            } else {
+                resource_dir.join("python").join("bin").join("python3.12")
+            };
+            if !bundled_python.is_file() {
+                return Err(boxed("packaged Python runtime for RuyiPage is incomplete"));
+            }
             let playwright_runtime = cli_compatible_windows_path(
                 &resource_dir
                     .join("playwright")
