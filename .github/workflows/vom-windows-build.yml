@@ -1,0 +1,88 @@
+name: vom Windows build
+
+# Builds the Windows x86-64 NSIS installer from whatever is on `vom`, without
+# touching upstream's release workflows. New file on purpose: a rebase never
+# conflicts with it, and it pins the toolchain this lockfile was generated with.
+on:
+  push:
+    branches: [vom]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vom-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows x64 installer
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # Verified by scripts/prepare-windows-bundle.ts against the pinned Firefox runtime.
+      ALIASMODE_FIREFOX_ARCHIVE: ${{ github.workspace }}\artifacts\firefox\aliasmode-159.0-beta.43-win.x86_64.zip
+      ALIASMODE_FIREFOX_ARCHIVE_SHA256: 1d8716f122d075209dc2b681885e8570fab980bf673f5b6a8dbce9bf3a6cc23f
+      ALIASMODE_FIREFOX_EXECUTABLE_SHA256: b6fd16ae4f34bc8941a4237fd728b973d0b304a405bf7db0305fbbb433a4a5db
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # Matches the bun that wrote bun.lock, so --frozen-lockfile holds.
+          bun-version: 1.4.5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.89
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+
+      - name: Install JavaScript dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Download the pinned AliasMode Firefox Windows archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path (Split-Path $env:ALIASMODE_FIREFOX_ARCHIVE) | Out-Null
+          $url = "https://github.com/aliasmode/aliasmode-firefox/releases/download/aliasmode-runtime-159.0-beta.43-r2/aliasmode-159.0-beta.43-win.x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $env:ALIASMODE_FIREFOX_ARCHIVE
+          $sha = (Get-FileHash -LiteralPath $env:ALIASMODE_FIREFOX_ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne $env:ALIASMODE_FIREFOX_ARCHIVE_SHA256) {
+            throw "AliasMode Firefox archive SHA-256 mismatch: $sha"
+          }
+
+      - name: Stage the sidecar, runtime and agent bundle
+        run: bun run desktop:prepare
+
+      - name: Build the NSIS offline installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\scripts\build-windows-installer.ps1 -Flavor full -OutputDirectory ".\out"
+
+      - name: Write checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = @(Get-ChildItem -LiteralPath ".\out" -File -Filter "*.exe")
+          if ($installer.Count -ne 1) { throw "expected exactly one installer in out" }
+          $hash = (Get-FileHash -LiteralPath $installer[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($installer[0].Name)" | Set-Content ".\out\SHA256SUMS.txt" -Encoding ascii
+          Get-Content ".\out\SHA256SUMS.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aliasmode-windows-x64
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
