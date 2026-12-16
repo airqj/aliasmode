@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import trayPanel from "./web/tray-panel.html";
 import index from "./web/index.html";
 import { profileDisplayNo, type Launcher } from "./launcher.ts";
+import { createRuyipageInterceptor } from "./ruyipage-ext/index.ts";
 import type { ProfileStore } from "./store.ts";
 import type { RemoteCoordinator } from "./remote.ts";
 import type { AppConfigStore } from "./app-config.ts";
@@ -179,7 +180,30 @@ function isCloudProfileRoute(req: Request): boolean {
       pathname === "/api/v1/user/update"));
 }
 
+const ruyipageInterceptors = new WeakMap<Launcher, ReturnType<typeof createRuyipageInterceptor>>();
+
+function ruyipageInterceptorFor(launcher: Launcher, store: ProfileStore) {
+  let interceptor = ruyipageInterceptors.get(launcher);
+  if (!interceptor) {
+    interceptor = createRuyipageInterceptor({ store, launcher, localCreate: true });
+    ruyipageInterceptors.set(launcher, interceptor);
+  }
+  return interceptor;
+}
+
 async function handleAutomationRequest(
+  req: Request,
+  opts: DashboardServerOptions,
+  lifecycle: BrowserLifecycleContext,
+): Promise<Response> {
+  const { launcher, store } = opts;
+  const inner = () => handleAutomationRequestInner(req, opts, lifecycle);
+  // Cloud owns the roster and browser control; RuyiPage integration stays local.
+  if (opts.cloudBrowser) return inner();
+  return ruyipageInterceptorFor(launcher, store)(req, inner);
+}
+
+async function handleAutomationRequestInner(
   req: Request,
   opts: DashboardServerOptions,
   lifecycle: BrowserLifecycleContext,

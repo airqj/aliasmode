@@ -23,6 +23,7 @@
 import { parseExport, decodeText, splitRecords } from "./parse.ts";
 import { ProfileStore } from "./store.ts";
 import { Launcher, readSnapshotChildBounded } from "./launcher.ts";
+import { wrapLauncherWithRuyipage } from "./ruyipage-ext/index.ts";
 import { linuxChromiumSandboxBlocked } from "./aliasmode-chromium.ts";
 import { AutofillBridge } from "./autofill-bridge.ts";
 import {
@@ -398,7 +399,7 @@ function makeLauncher(
   const noSandbox = has(rest, "no-sandbox") || (process.platform === "linux" && process.getuid?.() === 0);
   const autofill = new AutofillBridge(store);
   autofill.listen();
-  return new Launcher({
+  const launcher = new Launcher({
     store,
     autofill,
     dataRoot: defaultDataRoot,
@@ -429,6 +430,7 @@ function makeLauncher(
     // "something went wrong opening your profile" dialog) instead of the login being disk-authoritative.
     ...(remoteMode ? { ensureCookies: async () => ({ injected: false }), resetStorageOnUncleanExit: true } : {}),
   });
+  return wrapLauncherWithRuyipage(launcher);
 }
 
 /** Download the browser runtimes that saved and newly saved profiles need, so a first open does not wait. */

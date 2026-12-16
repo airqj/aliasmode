@@ -1,0 +1,357 @@
+/**
+ * In-place wrapper around the upstream Launcher for RuyiPage profiles.
+ *
+ * A profile is in RuyiPage mode when its directory holds `fpfile.txt`. Every
+ * other profile (Chromium, upstream Firefox with `firefoxOwner`) falls through
+ * to the original methods unchanged, so upstream needs zero edits.
+ */
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Launcher, LaunchGeneration, LaunchStartOptions, LaunchStartResult } from "../launcher.ts";
+import { allocatePort } from "../ports.ts";
+import type { ProxyRelay } from "../proxy-relay.ts";
+import { startProxyRelay } from "../proxy-relay.ts";
+import { proxyIdentityKey } from "../proxy.ts";
+import type { LaunchInfo, ProxySpec } from "../types.ts";
+import type { ProfileStore } from "../store.ts";
+import {
+  FPFILE,
+  disableStaleGeolocation,
+  isRuyipageDir,
+  readMeta,
+  writeMetaAtomic,
+} from "./meta-store.ts";
+import {
+  buildRuyipageLaunchArgs,
+  isRuyipageProcessAlive,
+  resolveRuyipageFirefoxBinary,
+  spawnRuyipageFirefox,
+  stopRuyipageProcess,
+  syncRuyipageUserJs,
+  waitForRuyipageBidiReady,
+  type RuyipageBinary,
+} from "./process-runner.ts";
+
+export interface RuyipageRunnerHooks {
+  resolveBinary: () => RuyipageBinary;
+  spawnFirefox: (a: { binary: string; args: string[]; stderrLogPath: string }) => { pid: number };
+  waitReady: (pid: number, port: number, timeoutMs: number) => Promise<void>;
+  isProcessAlive: (pid: number, userDataDir: string, port: number) => Promise<boolean>;
+  stopProcess: (pid: number, userDataDir: string) => Promise<boolean>;
+  syncUserJs: (userDataDir: string, proxy: ProxySpec | null) => void;
+}
+
+const DEFAULT_HOOKS: RuyipageRunnerHooks = {
+  resolveBinary: () => resolveRuyipageFirefoxBinary(),
+  spawnFirefox: spawnRuyipageFirefox,
+  waitReady: waitForRuyipageBidiReady,
+  isProcessAlive: isRuyipageProcessAlive,
+  stopProcess: stopRuyipageProcess,
+  syncUserJs: syncRuyipageUserJs,
+};
+
+type StartEntry = { argsKey: string; promise: Promise<LaunchStartResult> };
+
+function RuyipageBidiReadyTimeoutMs(): number {
+  const raw = Number(process.env.RUYIPAGE_BIDI_READY_TIMEOUT_MS ?? "");
+  return Number.isFinite(raw) && raw > 0 ? raw : 60_000;
+}
+
+export function needsRuyiRelay(proxy: ProxySpec | null): boolean {
+  return !!proxy && (!!proxy.user || !!proxy.pass);
+}
+
+export function effectiveRuyipageProxy(proxy: ProxySpec | null, relay: ProxyRelay | null): ProxySpec | null {
+  if (!relay || !proxy) return proxy;
+  return { type: proxy.type, host: "127.0.0.1", port: String(relay.port), user: "", pass: "" };
+}
+
+export interface RuyipageLauncherInternals {
+  __ruyipageStartsInFlight: Map<string, StartEntry>;
+  __ruyipageStopsInFlight: Map<string, Promise<boolean>>;
+  __ruyipageRelays: Map<string, ProxyRelay>;
+}
+
+export function wrapLauncherWithRuyipage(
+  launcher: Launcher,
+  hooks: Partial<RuyipageRunnerHooks> = {},
+): Launcher {
+  const runner: RuyipageRunnerHooks = { ...DEFAULT_HOOKS, ...hooks };
+  const store = (launcher as unknown as { store: ProfileStore }).store;
+  const dirOf = (id: string) => launcher.userDataDir(id);
+
+  const startsInFlight = new Map<string, StartEntry>();
+  const stopsInFlight = new Map<string, Promise<boolean>>();
+  const relays = new Map<string, ProxyRelay>((launcher as unknown as Partial<RuyipageLauncherInternals>).__ruyipageRelays ?? []);
+
+  (launcher as unknown as RuyipageLauncherInternals).__ruyipageStartsInFlight = startsInFlight;
+  (launcher as unknown as RuyipageLauncherInternals).__ruyipageStopsInFlight = stopsInFlight;
+  (launcher as unknown as RuyipageLauncherInternals).__ruyipageRelays = relays;
+
+  const origStart = launcher.start.bind(launcher);
+  const origStop = launcher.stop.bind(launcher);
+  const origActive = launcher.active.bind(launcher);
+  const origCertifiedActive = launcher.certifiedActive.bind(launcher);
+  const origCertifySurvivors = launcher.certifySurvivors.bind(launcher);
+  const origReconcileOrphans = launcher.reconcileOrphans.bind(launcher);
+  const origProfileDeletionBlocked = launcher.profileDeletionBlocked.bind(launcher);
+
+  const closeRelay = (id: string) => {
+    const relay = relays.get(id);
+    if (!relay) return;
+    try {
+      relay.close();
+    } catch {
+      /* best effort */
+    }
+    relays.delete(id);
+  };
+
+  const generationMatches = (launch: LaunchInfo | null, expected?: LaunchGeneration): boolean => {
+    if (!expected) return true;
+    if (!launch) return false;
+    return launch.debugPort === expected.debugPort && launch.startedAt === expected.startedAt;
+  };
+
+  async function liveRuyipageLaunch(id: string): Promise<LaunchInfo | null> {
+    const launch = store.getLaunch(id);
+    if (!launch) return null;
+    if (!isRuyipageDir(dirOf(id))) return launch;
+    const alive = await runner.isProcessAlive(launch.pid, launch.userDataDir || dirOf(id), launch.debugPort);
+    if (alive) return launch;
+    closeRelay(id);
+    store.clearLaunch(id);
+    return null;
+  }
+
+  async function startRuyipage(id: string, args: string[] | undefined, opts: LaunchStartOptions): Promise<LaunchStartResult> {
+    const profile = store.getProfile(id);
+    if (!profile) throw new Error(`no such profile: ${id}`);
+    const dir = dirOf(id);
+    if (!existsSync(join(dir, FPFILE))) throw new Error(`no such profile: ${id}`);
+
+    const existing = await liveRuyipageLaunch(id);
+    if (existing) {
+      return { ws: existing.ws, port: existing.debugPort, reattached: true };
+    }
+
+    const prevPort = store.getBidiPort(id);
+    const port = allocatePort({
+      inUse: store.bidiPortsExcept(id),
+      preferred: prevPort ?? undefined,
+    });
+    if (port !== prevPort) store.setBidiPort(id, port);
+
+    // Proxy changes invalidate any geolocation resolved for the previous exit.
+    const proxyKey = proxyIdentityKey(profile.proxy);
+    let meta = readMeta(dir);
+    if (meta && meta.lastProxyKey !== proxyKey) {
+      meta = disableStaleGeolocation(dir, { ...meta, lastProxyKey: proxyKey });
+      writeMetaAtomic(dir, meta);
+    }
+
+    let relay: ProxyRelay | null = null;
+    let pid: number | null = null;
+    const stderrLogPath = join(tmpdir(), `aliasmode-ruyipage-${id}.log`);
+    try {
+      closeRelay(id);
+      if (needsRuyiRelay(profile.proxy) && profile.proxy) {
+        const upstream = profile.proxy;
+        relay = await startProxyRelay({
+          type: upstream.type === "socks5" ? "socks5" : "http",
+          host: upstream.host,
+          port: Number(upstream.port),
+          user: upstream.user,
+          pass: upstream.pass,
+        });
+        relays.set(id, relay);
+      }
+      runner.syncUserJs(dir, effectiveRuyipageProxy(profile.proxy, relay));
+
+      const binary = runner.resolveBinary();
+      const launchArgs = buildRuyipageLaunchArgs({
+        userDataDir: dir,
+        fpfilePath: join(dir, FPFILE),
+        bidiPort: port,
+        extraArgs: args ?? [],
+      });
+      const spawned = runner.spawnFirefox({ binary: binary.path, args: launchArgs, stderrLogPath });
+      pid = spawned.pid;
+      const prevLaunch = store.getLaunch(id);
+      const startedAt = Math.max(Date.now(), (prevLaunch?.startedAt ?? 0) + 1);
+      const ws = `ws://127.0.0.1:${port}/session`;
+      store.recordLaunch({
+        profileId: id,
+        engine: "firefox",
+        pid,
+        debugPort: port,
+        ws,
+        startedAt,
+        relayPort: relay?.port,
+        binaryPath: binary.path,
+        userDataDir: dir,
+        binarySha256: "ruyipage",
+        personaDigest: "ruyipage",
+        headless: false,
+      });
+      await runner.waitReady(pid, port, RuyipageBidiReadyTimeoutMs());
+      return { ws, port };
+    } catch (error) {
+      if (pid !== null) await runner.stopProcess(pid, dir).catch(() => false);
+      store.clearLaunch(id);
+      closeRelay(id);
+      store.setBidiPort(id, prevPort ?? 0);
+      throw error;
+    }
+  }
+
+  launcher.start = async (
+    id: string,
+    launchArgs?: string[],
+    opts: LaunchStartOptions = {},
+  ): Promise<LaunchStartResult> => {
+    if (!isRuyipageDir(dirOf(id))) return origStart(id, launchArgs, opts);
+
+    const argsKey = JSON.stringify(launchArgs ?? []) + "|" + String(!!opts.headless);
+    const inflight = startsInFlight.get(id);
+    if (inflight) {
+      if (inflight.argsKey !== argsKey) {
+        throw new Error("mode_conflict: a RuyiPage launch for this profile is already in flight with different arguments");
+      }
+      return inflight.promise;
+    }
+
+    // A stop requested before this start must settle first; the two never spawn concurrently.
+    const stopping = stopsInFlight.get(id);
+    const entry: StartEntry = { argsKey, promise: Promise.resolve() as unknown as Promise<LaunchStartResult> };
+    entry.promise = (async () => {
+      if (stopping) await stopping.catch(() => false);
+      return startRuyipage(id, launchArgs, opts);
+    })();
+    startsInFlight.set(id, entry);
+    try {
+      return await entry.promise;
+    } finally {
+      if (startsInFlight.get(id) === entry) startsInFlight.delete(id);
+    }
+  };
+
+  launcher.stop = async (id: string, expected?: LaunchGeneration): Promise<boolean> => {
+    if (!isRuyipageDir(dirOf(id))) return origStop(id, expected);
+
+    const existingStop = stopsInFlight.get(id);
+    if (existingStop) {
+      const ok = await existingStop;
+      if (!ok) return false;
+      const launch = store.getLaunch(id);
+      return !launch || generationMatches(launch, expected);
+    }
+
+    // Capture only the start that was already in flight when stop was called; a start
+    // arriving later waits for this stop instead (no deadlock, no extra kill).
+    const startAtStop = startsInFlight.get(id)?.promise ?? null;
+    const current = store.getLaunch(id);
+    if (expected && current && !generationMatches(current, expected)) return false;
+
+    const stopPromise = (async () => {
+      if (startAtStop) await startAtStop.catch(() => undefined);
+      const launch = store.getLaunch(id);
+      if (launch) {
+        const ok = await runner.stopProcess(launch.pid, launch.userDataDir || dirOf(id));
+        if (!ok) return false;
+      }
+      store.clearLaunch(id);
+      closeRelay(id);
+      return true;
+    })();
+    stopsInFlight.set(id, stopPromise);
+    try {
+      return await stopPromise;
+    } finally {
+      if (stopsInFlight.get(id) === stopPromise) stopsInFlight.delete(id);
+    }
+  };
+
+  launcher.active = async (id: string): Promise<boolean> => {
+    if (!isRuyipageDir(dirOf(id))) return origActive(id);
+    if (startsInFlight.has(id)) return true;
+    const launch = await liveRuyipageLaunch(id);
+    return launch !== null;
+  };
+
+  launcher.certifiedActive = async (id: string): Promise<boolean> => {
+    if (!isRuyipageDir(dirOf(id))) return origCertifiedActive(id);
+    if (startsInFlight.has(id)) return true;
+    return launcher.active(id);
+  };
+
+  launcher.profileDeletionBlocked = (id: string): boolean => {
+    if (startsInFlight.has(id) || stopsInFlight.has(id) || relays.has(id)) return true;
+    return origProfileDeletionBlocked(id);
+  };
+
+  launcher.certifySurvivors = async () => {
+    let certified = 0;
+    let stopped = 0;
+    for (const launch of store.listLaunches()) {
+      if (!isRuyipageDir(dirOf(launch.profileId))) continue;
+      const alive = await runner.isProcessAlive(launch.pid, launch.userDataDir || dirOf(launch.profileId), launch.debugPort);
+      if (alive && launch.binaryPath && launch.binarySha256 && launch.personaDigest) {
+        certified++;
+      } else {
+        if (alive) await runner.stopProcess(launch.pid, launch.userDataDir || dirOf(launch.profileId)).catch(() => false);
+        store.clearLaunch(launch.profileId);
+        closeRelay(launch.profileId);
+        stopped++;
+      }
+    }
+    const rest = await origCertifySurvivors();
+    return { certified: rest.certified + certified, stopped: rest.stopped + stopped };
+  };
+
+  launcher.reconcileOrphans = async () => {
+    let cleared = 0;
+    for (const launch of store.listLaunches()) {
+      if (!isRuyipageDir(dirOf(launch.profileId))) continue;
+      const alive = await runner.isProcessAlive(launch.pid, launch.userDataDir || dirOf(launch.profileId), launch.debugPort);
+      if (alive) continue;
+      closeRelay(launch.profileId);
+      store.clearLaunch(launch.profileId);
+      cleared++;
+    }
+    const rest = await origReconcileOrphans();
+    return { cleared: rest.cleared + cleared };
+  };
+
+  return launcher;
+}
+
+/** Remove a RuyiPage data directory without leaking sidecar files. */
+export function removeRuyipageDataDir(userDataDir: string): void {
+  if (!existsSync(userDataDir)) return;
+  if (!isRuyipageDir(userDataDir)) {
+    throw new Error(`refusing to remove non-RuyiPage directory: ${userDataDir}`);
+  }
+  rmSync(userDataDir, { recursive: true, force: true });
+}
+
+export function isRuyipageProfileDir(userDataDir: string): boolean {
+  if (!existsSync(userDataDir)) return false;
+  try {
+    if (!isRuyipageDir(userDataDir)) return false;
+    readdirSync(userDataDir);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** RuyiPage directories are only created by our create/migration paths. */
+export function ensureRuyipageDirEmpty(userDataDir: string): void {
+  mkdirSync(userDataDir, { recursive: true });
+  if (readdirSync(userDataDir).length > 0) {
+    throw new Error(`profile directory already exists: ${userDataDir}`);
+  }
+}
+

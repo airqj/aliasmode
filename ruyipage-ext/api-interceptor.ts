@@ -1,0 +1,480 @@
+/**
+ * AdsPower-compatible API interception for RuyiPage profiles.
+ *
+ * Only requests that opt in with `firefox_runtime: "ruyipage"` (create) or
+ * responses that belong to a profile directory holding `fpfile.txt` are
+ * touched. Everything else is passed straight to the original handler.
+ */
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import type { Launcher } from "../launcher.ts";
+import type { ProfileStore } from "../store.ts";
+import type { NewProfileInput } from "../create.ts";
+import { buildNewProfile, generateId } from "../create.ts";
+import { assertSafeProfileId } from "../profile-id.ts";
+import { parseStrictCores, parseStrictResolution, parseStrictTimezone } from "../parse.ts";
+import { normalizeProfileLocale } from "../profile-locale.ts";
+import { normalizeProxySpec, proxyIdentityKey } from "../proxy.ts";
+import { attachTimezones } from "../geoip.ts";
+import { completeProfileFingerprint, syncFirefoxTimezone } from "../firefox-config.ts";
+import { deterministicSeed, editedProfileHardware } from "../fingerprint.ts";
+import { creationFingerprintEdits } from "../fingerprint-presets.ts";
+import type { Profile, ProxySpec } from "../types.ts";
+import {
+  FPFILE,
+  disableStaleGeolocation,
+  isRuyipageDir,
+  readMeta,
+  writeFileAtomic,
+  writeMetaAtomic,
+  type RuyipageEmulationConfig,
+  type RuyipageSidecarMeta,
+} from "./meta-store.ts";
+import { needsRuyiRelay } from "./launcher-patch.ts";
+import {
+  generateRuyipageFpfileViaPython,
+  resolveRuyipageFirefoxBinary,
+  syncRuyipageUserJs,
+  type RuyipageBinary,
+} from "./process-runner.ts";
+
+type GeoipFetch = (url: string, init: RequestInit) => Promise<{ json(): Promise<any> }>;
+
+export interface RuyipageInterceptorDeps {
+  store: ProfileStore;
+  launcher: Launcher;
+  /** When false (Cloud/hub owns the roster), create/update stay on the original path. */
+  localCreate?: boolean;
+  geoipFetch?: GeoipFetch;
+  generateFpfile?: typeof generateRuyipageFpfileViaPython;
+  resolveBinary?: () => RuyipageBinary;
+}
+
+function isObject(value: unknown): value is Record<string, any> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function fail(msg: string): Response {
+  return Response.json({ code: -1, msg, data: {} });
+}
+
+function ok(data: unknown): Response {
+  return Response.json({ code: 0, msg: "success", data });
+}
+
+function normalizeGroup(g: unknown): string {
+  const s = String(g ?? "").trim();
+  return s === "0" ? "" : s;
+}
+
+function proxyFromCreateBody(px: any): ProxySpec | null {
+  if (!isObject(px) || !nonEmptyString(px.proxy_host)) return null;
+  return normalizeProxySpec({
+    type: String(px.proxy_type || "http"),
+    host: String(px.proxy_host).trim(),
+    port: String(px.proxy_port ?? ""),
+    user: String(px.proxy_user ?? ""),
+    pass: String(px.proxy_password ?? ""),
+  });
+}
+
+function screenFromBody(body: any): string {
+  const raw = nonEmptyString(body?.fingerprint_config?.screen_resolution) ?? nonEmptyString(body?.screen);
+  if (raw) {
+    try {
+      const { width, height } = parseStrictResolution(raw.replace(/_/g, "x"));
+      if (width >= 320 && width <= 7680 && height >= 320 && height <= 7680) return `${width}x${height}`;
+    } catch {
+      /* fall through to the builder default */
+    }
+  }
+  return "";
+}
+
+function inputFromRuyipageCreateBody(body: any, id: string): NewProfileInput {
+  return {
+    name: (typeof body?.name === "string" ? body.name : "").trim() || id,
+    group: normalizeGroup(body?.group_id),
+    platform: typeof body?.domain_name === "string" ? body.domain_name : "",
+    username: typeof body?.username === "string" ? body.username : "",
+    password: typeof body?.password === "string" ? body.password : "",
+    email: typeof body?.email === "string" ? body.email : "",
+    emailPassword: typeof body?.email_password === "string"
+      ? body.email_password
+      : (typeof body?.emailPassword === "string" ? body.emailPassword : ""),
+    twofa: typeof body?.fakey === "string"
+      ? body.fakey
+      : (typeof body?.twofa === "string" ? body.twofa : ""),
+    proxy: proxyFromCreateBody(body?.user_proxy_config),
+    screen: screenFromBody(body),
+    engine: "firefox",
+  };
+}
+
+function adsPowerProxyConfig(proxy: ProxySpec | null): Record<string, unknown> {
+  if (!proxy) return { proxy_soft: "no_proxy" };
+  return {
+    proxy_soft: "other",
+    proxy_type: proxy.type,
+    proxy_host: proxy.host,
+    proxy_port: proxy.port,
+    proxy_user: proxy.user,
+    proxy_password: proxy.pass,
+  };
+}
+
+const EMULATION_NUMBER_KEYS = [
+  "screen_width",
+  "screen_height",
+  "geolocation.latitude",
+  "geolocation.longitude",
+  "geolocation.accuracy",
+  "geolocation.altitude",
+  "geolocation.altitudeAccuracy",
+  "geolocation.heading",
+  "geolocation.speed",
+] as const;
+const EMULATION_STRING_KEYS = ["timezone", "language", "language_primary", "accept_language", "geolocation.timestamp"] as const;
+
+function coerceEmulation(input: unknown): Partial<RuyipageEmulationConfig> {
+  const out: Record<string, unknown> = {};
+  if (!isObject(input)) return out as Partial<RuyipageEmulationConfig>;
+  for (const key of EMULATION_NUMBER_KEYS) {
+    const value = input[key];
+    if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
+    else if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) out[key] = Number(value);
+  }
+  for (const key of EMULATION_STRING_KEYS) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) out[key] = value.trim();
+  }
+  if (typeof input["geolocation.enabled"] === "boolean") out["geolocation.enabled"] = input["geolocation.enabled"];
+  return out as Partial<RuyipageEmulationConfig>;
+}
+
+function sanitizeGeolocation(emulation: RuyipageEmulationConfig): RuyipageEmulationConfig {
+  const next: RuyipageEmulationConfig = { ...emulation };
+  if (next["geolocation.enabled"] !== true) {
+    next["geolocation.enabled"] = false;
+    delete next["geolocation.latitude"];
+    delete next["geolocation.longitude"];
+  } else if (
+    typeof next["geolocation.latitude"] !== "number" ||
+    typeof next["geolocation.longitude"] !== "number"
+  ) {
+    next["geolocation.enabled"] = false;
+    delete next["geolocation.latitude"];
+    delete next["geolocation.longitude"];
+  }
+  return next;
+}
+
+function fallbackMetaFromProfile(profile: Profile, dir: string): RuyipageSidecarMeta {
+  const existing = readMeta(dir);
+  if (existing) return existing;
+  return {
+    version: 1,
+    lastProxyKey: proxyIdentityKey(profile.proxy),
+    emulation: sanitizeGeolocation({
+      screen_width: profile.screenWidth,
+      screen_height: profile.screenHeight,
+      timezone: profile.timezone || "UTC",
+      ...(profile.locale ? { language: profile.locale, language_primary: profile.locale } : {}),
+      "geolocation.enabled": false,
+    }),
+  };
+}
+
+function existingProfileCheck(store: ProfileStore): (id: string) => boolean {
+  return (id) => !!store.getProfile(id) || store.isTrashed(id) || store.hasCaseVariant(id);
+}
+
+export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
+  const creatingIds = new Set<string>();
+  const generateFpfile = deps.generateFpfile ?? generateRuyipageFpfileViaPython;
+  const resolveBinary = deps.resolveBinary ?? (() => resolveRuyipageFirefoxBinary());
+  const dirOf = (id: string) => deps.launcher.userDataDir(id);
+
+  async function handleCreate(req: Request, next: () => Promise<Response>): Promise<Response> {
+    // Read a clone so the original request body stays untouched for next().
+    const body = await req.clone().json().catch(() => null);
+    if (!isObject(body) || body.firefox_runtime !== "ruyipage") return next();
+    if (deps.localCreate === false) return next();
+
+    let finalId: string;
+    let empty = false;
+    const exists = existingProfileCheck(deps.store);
+    try {
+      if (body.user_id !== undefined && body.user_id !== null && body.user_id !== "") {
+        assertSafeProfileId(body.user_id);
+        finalId = body.user_id;
+        if (exists(finalId)) return fail(`profile already exists: ${finalId}`);
+      } else {
+        finalId = generateId(exists);
+      }
+      empty = !nonEmptyString(body.name);
+    } catch (error) {
+      return fail(errorMessage(error));
+    }
+    void empty;
+
+    if (creatingIds.has(finalId)) return fail(`profile create already in progress: ${finalId}`);
+    creatingIds.add(finalId);
+
+    let dir: string | null = null;
+    try {
+      let profile = buildNewProfile(
+        inputFromRuyipageCreateBody(body, finalId),
+        exists,
+        () => deterministicSeed(finalId),
+      );
+      profile.id = finalId;
+      profile.name = (typeof body.name === "string" ? body.name : "").trim() || finalId;
+      profile.engine = profile.engine ?? "firefox";
+
+      const fpCfg = isObject(body.fingerprint_config) ? body.fingerprint_config : {};
+      const emuIn = coerceEmulation(body.ruyipage_emulation);
+      const timezoneInput = nonEmptyString(fpCfg.timezone) ?? nonEmptyString(emuIn.timezone);
+      const localeInput = nonEmptyString(fpCfg.language) ?? nonEmptyString(fpCfg.locale) ?? nonEmptyString(emuIn.language);
+      const coresInput = fpCfg.cores ?? emuIn["cores" as keyof typeof emuIn];
+      const blockMediaInput = fpCfg.block_media ?? fpCfg.blockMedia;
+
+      const hasExplicitGeo = !!(timezoneInput || localeInput);
+      if (!hasExplicitGeo && profile.proxy) {
+        await attachTimezones([profile], deps.geoipFetch, true).catch(() => undefined);
+      }
+
+      const edits = creationFingerprintEdits({
+        timezone: timezoneInput,
+        locale: localeInput,
+        cores: coresInput,
+        blockMedia: blockMediaInput,
+      });
+      if (edits.timezone !== undefined) {
+        profile.timezone = parseStrictTimezone(edits.timezone);
+        profile.timezoneManual = true;
+      }
+      if (edits.locale !== undefined) {
+        const locale = normalizeProfileLocale(edits.locale);
+        if (locale) {
+          profile.locale = locale;
+          profile.localeManual = true;
+        }
+      }
+      if (edits.cores !== undefined) {
+        const hardware = editedProfileHardware(profile, parseStrictCores(edits.cores));
+        if (hardware) profile.hardware = hardware;
+        else delete profile.hardware;
+      }
+      if (edits.blockMedia === true) profile.blockMedia = true;
+
+      if (profile.timezone && profile.engine === "firefox") {
+        try {
+          syncFirefoxTimezone(profile);
+        } catch {
+          /* a profile built without a Firefox block keeps its stored timezone */
+        }
+      }
+      profile = completeProfileFingerprint(profile);
+
+      const profileDir = dirOf(finalId);
+      if (existsSync(profileDir) && readdirSync(profileDir).length > 0) {
+        throw new Error(`profile directory already exists: ${profileDir}`);
+      }
+      mkdirSync(profileDir, { recursive: true });
+      dir = profileDir;
+
+      let fpfileContent: string;
+      let generatedEmulation: RuyipageEmulationConfig;
+      const providedFpfile = typeof body.fpfile_content === "string" ? body.fpfile_content : "";
+      if (providedFpfile.trim()) {
+        fpfileContent = providedFpfile;
+        generatedEmulation = {
+          screen_width: profile.screenWidth,
+          screen_height: profile.screenHeight,
+          timezone: profile.timezone || nonEmptyString(emuIn.timezone) || "UTC",
+          ...(profile.locale ? { language: profile.locale } : {}),
+          ...(nonEmptyString(emuIn.accept_language) ? { accept_language: nonEmptyString(emuIn.accept_language) } : {}),
+          "geolocation.enabled": false,
+        };
+      } else {
+        let major: number | null = null;
+        try {
+          major = resolveBinary().major;
+        } catch {
+          /* fpfile generation falls back to the pinned 161 kernel version */
+        }
+        const generated = await generateFpfile({
+          proxy: profile.proxy,
+          screen: `${profile.screenWidth}x${profile.screenHeight}`,
+          firefoxMajor: major,
+          profileId: finalId,
+          timezone: profile.timezone || undefined,
+          locale: profile.locale || undefined,
+        });
+        fpfileContent = generated.fpfileContent;
+        generatedEmulation = generated.emulation;
+      }
+      writeFileAtomic(join(profileDir, FPFILE), fpfileContent);
+
+      const emulation = sanitizeGeolocation({
+        ...generatedEmulation,
+        ...emuIn,
+        screen_width: profile.screenWidth,
+        screen_height: profile.screenHeight,
+        timezone: profile.timezone || emuIn.timezone || generatedEmulation.timezone || "UTC",
+        ...(profile.locale
+          ? { language: profile.locale, language_primary: profile.locale }
+          : {}),
+      });
+      writeMetaAtomic(profileDir, {
+        version: 1,
+        lastProxyKey: proxyIdentityKey(profile.proxy),
+        emulation,
+      });
+      syncRuyipageUserJs(profileDir, needsRuyiRelay(profile.proxy) ? null : profile.proxy);
+
+      deps.store.upsertProfile(profile);
+      return ok({ id: finalId });
+    } catch (error) {
+      if (dir) rmSync(dir, { recursive: true, force: true });
+      return fail(errorMessage(error));
+    } finally {
+      creatingIds.delete(finalId);
+    }
+  }
+
+  async function handleUpdate(req: Request, next: () => Promise<Response>): Promise<Response> {
+    // AdsPower's update body must be inspected only after the original handler succeeds;
+    // cloning BEFORE next() keeps the body readable from the clone.
+    const reqClone = req.clone();
+    const res = await next();
+    if (!res.ok) return res;
+    let payload: any;
+    try {
+      payload = await res.clone().json();
+    } catch {
+      return res;
+    }
+    if (!payload || payload.code !== 0) return res;
+
+    let body: any = null;
+    try {
+      body = await reqClone.json();
+    } catch {
+      return res;
+    }
+    const id = typeof body?.user_id === "string" ? body.user_id : "";
+    if (!id) return res;
+    try {
+      const profile = deps.store.getProfile(id);
+      const dir = dirOf(id);
+      if (!profile || !isRuyipageDir(dir)) return res;
+
+      let meta = fallbackMetaFromProfile(profile, dir);
+      const proxyKey = proxyIdentityKey(profile.proxy);
+      if (meta.lastProxyKey !== proxyKey) {
+        meta = disableStaleGeolocation(dir, { ...meta, lastProxyKey: proxyKey });
+      }
+
+      const fpCfg = isObject(body.fingerprint_config) ? body.fingerprint_config : {};
+      const emuIn = coerceEmulation(body.ruyipage_emulation);
+      const timezone = nonEmptyString(fpCfg.timezone) ?? nonEmptyString(emuIn.timezone) ?? profile.timezone;
+      const language = nonEmptyString(fpCfg.language) ?? nonEmptyString(fpCfg.locale) ?? nonEmptyString(emuIn.language) ?? profile.locale;
+      meta.emulation = sanitizeGeolocation({
+        ...meta.emulation,
+        ...emuIn,
+        screen_width: profile.screenWidth,
+        screen_height: profile.screenHeight,
+        ...(timezone ? { timezone } : {}),
+        ...(language ? { language, language_primary: language } : {}),
+      });
+      writeMetaAtomic(dir, meta);
+      syncRuyipageUserJs(dir, needsRuyiRelay(profile.proxy) ? null : profile.proxy);
+    } catch (error) {
+      console.warn(`[ruyipage-ext] update refresh failed for ${id}: ${errorMessage(error)}`);
+    }
+    return res;
+  }
+
+  async function handleList(_req: Request, next: () => Promise<Response>): Promise<Response> {
+    const res = await next();
+    if (!res.ok) return res;
+    let payload: any;
+    try {
+      payload = await res.clone().json();
+    } catch {
+      return res;
+    }
+    const list = payload?.data?.list;
+    if (!Array.isArray(list)) return res;
+    for (const item of list) {
+      if (!isObject(item)) continue;
+      const id = typeof item.user_id === "string" ? item.user_id : "";
+      if (!id) continue;
+      const profile = deps.store.getProfile(id);
+      if (!profile) continue;
+      item.user_proxy_config = adsPowerProxyConfig(profile.proxy);
+      const dir = dirOf(id);
+      if (isRuyipageDir(dir)) {
+        item.engine = "firefox";
+        item.firefox_runtime = "ruyipage";
+        item.fingerprint_config = { ...fallbackMetaFromProfile(profile, dir).emulation };
+      }
+    }
+    return Response.json(payload, { status: res.status });
+  }
+
+  async function handleBrowserStart(url: URL, next: () => Promise<Response>): Promise<Response> {
+    const res = await next();
+    if (!res.ok) return res;
+    let payload: any;
+    try {
+      payload = await res.clone().json();
+    } catch {
+      return res;
+    }
+    if (!payload || payload.code !== 0 || !isObject(payload.data)) return res;
+    const userId = url.searchParams.get("user_id") ?? "";
+    if (!userId) return res;
+    const profile = deps.store.getProfile(userId);
+    const dir = dirOf(userId);
+    if (!profile || !isRuyipageDir(dir)) return res;
+    payload.data = {
+      ...payload.data,
+      firefox_runtime: "ruyipage",
+      fingerprint_config: { ...fallbackMetaFromProfile(profile, dir).emulation },
+    };
+    return Response.json(payload, { status: res.status });
+  }
+
+  return async function interceptRuyipageRequest(
+    req: Request,
+    next: () => Promise<Response>,
+  ): Promise<Response> {
+    const url = new URL(req.url);
+    if (req.method === "POST" && url.pathname === "/api/v1/user/create") {
+      return handleCreate(req, next);
+    }
+    if (req.method === "POST" && url.pathname === "/api/v1/user/update") {
+      return handleUpdate(req, next);
+    }
+    if (req.method === "GET" && url.pathname === "/api/v1/user/list") {
+      return handleList(req, next);
+    }
+    if (req.method === "GET" && url.pathname === "/api/v1/browser/start") {
+      return handleBrowserStart(url, next);
+    }
+    return next();
+  };
+}
+
+export type { RuyipageInterceptorDeps as RuyipageInterceptor };

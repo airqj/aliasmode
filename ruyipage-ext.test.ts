@@ -1,0 +1,525 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ProfileStore } from "./store.ts";
+import { deterministicSeed } from "./fingerprint.ts";
+import { proxyIdentityKey } from "./proxy.ts";
+import type { Launcher } from "./launcher.ts";
+import type { LaunchStartResult } from "./launcher.ts";
+import type { Profile } from "./types.ts";
+import {
+  FPFILE,
+  META,
+  buildRuyipageLaunchArgs,
+  createRuyipageInterceptor,
+  disableStaleGeolocation,
+  isRuyipageDir,
+  mergeUserJs,
+  readMeta,
+  wrapLauncherWithRuyipage,
+  writeMetaAtomic,
+  type RuyipageEmulationConfig,
+  type RuyipageRunnerHooks,
+} from "./ruyipage-ext/index.ts";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => {
+  for (const run of cleanup.splice(0).reverse()) run();
+});
+
+let root = "";
+let store: ProfileStore;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "aliasmode-ruyipage-"));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  store = new ProfileStore(":memory:");
+  cleanup.push(() => store.close());
+});
+
+function seedProfile(id: string, overrides: Partial<Profile> = {}): Profile {
+  const profile: Profile = {
+    id,
+    accId: "",
+    name: id,
+    group: "",
+    username: "",
+    password: "",
+    twofa: "",
+    proxy: null,
+    ua: "",
+    timezone: "Asia/Shanghai",
+    screenWidth: 1920,
+    screenHeight: 1080,
+    fingerprintSeed: deterministicSeed(id),
+    cookies: [],
+    seeded: false,
+    engine: "firefox",
+    firefox: { version: 1, runtimeVersion: "161.0", config: { "navigator.userAgent": "Mozilla/5.0 Firefox/161.0" } },
+    ...overrides,
+  };
+  store.upsertProfile(profile);
+  return profile;
+}
+
+function ruyiDir(id: string, meta?: Record<string, unknown>, fpfile = "navigator.userAgent:Mozilla/5.0 Firefox/161.0\n"): string {
+  const dir = join(root, "profiles", id);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, FPFILE), fpfile, "utf8");
+  writeMetaAtomic(dir, {
+    version: 1,
+    lastProxyKey: "null",
+    emulation: {
+      screen_width: 1920,
+      screen_height: 1080,
+      timezone: "Asia/Shanghai",
+      language: "zh-CN",
+      ...(meta ?? {}),
+    } as RuyipageEmulationConfig,
+  });
+  return dir;
+}
+
+test("mergeUserJs keeps user prefs, replaces proxy block and adds file upload pref", () => {
+  const existing = [
+    'user_pref("browser.startup.homepage", "about:blank");',
+    'user_pref("network.proxy.type", 1);',
+    'user_pref("network.proxy.http", "10.0.0.1");',
+    'user_pref("network.proxy.http_port", 8080);',
+  ].join("\n");
+  const out = mergeUserJs(existing, { type: "http", host: "127.0.0.1", port: "41234", user: "", pass: "" });
+  expect(out).toContain('user_pref("browser.startup.homepage", "about:blank");');
+  expect(out).toContain('user_pref("network.proxy.http", "127.0.0.1");');
+  expect(out).toContain('user_pref("network.proxy.http_port", 41234);');
+  expect(out).toContain('user_pref("network.proxy.ssl", "127.0.0.1");');
+  expect(out).toContain('user_pref("media.peerconnection.ice.proxy_only", true);');
+  expect(out).toContain('user_pref("dom.file.createInChild", true);');
+  expect(out).not.toContain("10.0.0.1");
+  expect(out.match(/network\.proxy\.type/g)?.length).toBe(1);
+
+  const direct = mergeUserJs(out, null);
+  expect(direct).toContain('user_pref("network.proxy.type", 0);');
+  expect(direct).not.toContain("media.peerconnection.ice.proxy_only");
+  expect(direct).toContain('user_pref("dom.file.createInChild", true);');
+
+  const socks = mergeUserJs("", { type: "socks5", host: "127.0.0.1", port: "5000", user: "", pass: "" });
+  expect(socks).toContain('user_pref("network.proxy.socks", "127.0.0.1");');
+  expect(socks).toContain('user_pref("network.proxy.socks_remote_dns", true);');
+});
+
+test("buildRuyipageLaunchArgs matches the Firefox 161 contract", () => {
+  const args = buildRuyipageLaunchArgs({
+    userDataDir: "/tmp/p",
+    fpfilePath: "/tmp/p/fpfile.txt",
+    bidiPort: 9500,
+    extraArgs: ["--remote-debugging-port=9222", "--remote-debugging-address=127.0.0.1", "--width", "800", "--height", "600", "--lang=zh-CN"],
+  });
+  expect(args.slice(0, 10)).toEqual([
+    "-profile", "/tmp/p",
+    "--fpfile=/tmp/p/fpfile.txt",
+    "-no-remote",
+    "--new-instance",
+    "-remote-allow-system-access",
+    "--remote-debugging-port", "9500",
+    "-url", "about:blank",
+  ]);
+  expect(args).toContain("--lang=zh-CN");
+  expect(args).not.toContain("--width");
+  expect(args).not.toContain("800");
+  expect(args).not.toContain("--height");
+  expect(args).not.toContain("600");
+  expect(args.some((a) => a.startsWith("--remote-debugging-port=9222"))).toBe(false);
+});
+
+test("disableStaleGeolocation patches only the geolocation lines and meta", () => {
+  const dir = ruyiDir("geo", { "geolocation.enabled": true, "geolocation.latitude": 31.2, "geolocation.longitude": 121.4 });
+  const fp = [
+    "navigator.userAgent:Mozilla/5.0 Firefox/161.0",
+    "geolocation.enabled:true",
+    "geolocation.latitude:31.2",
+    "geolocation.longitude:121.4",
+    "geolocation.accuracy:15000",
+    "latitude:31.2",
+    "screen.width:1920",
+  ].join("\n");
+  writeFileSync(join(dir, FPFILE), `${fp}\n`, "utf8");
+  const meta = readMeta(dir)!;
+  const next = disableStaleGeolocation(dir, meta);
+  expect(next.emulation["geolocation.enabled"]).toBe(false);
+  expect(next.emulation["geolocation.latitude"]).toBeUndefined();
+  const text = readFileSync(join(dir, FPFILE), "utf8");
+  expect(text).toContain("geolocation.enabled:false\n");
+  expect(text).not.toMatch(/geolocation\.latitude:/);
+  expect(text).not.toMatch(/^latitude:/m);
+  expect(text).toContain("navigator.userAgent:Mozilla/5.0 Firefox/161.0\n");
+  expect(text).toContain("screen.width:1920\n");
+});
+
+function fakeLauncher(origCalls: string[] = []): Launcher {
+  const fake: Record<string, any> = {
+    store,
+    userDataDir: (id: string) => join(root, "profiles", id),
+    async start() { origCalls.push("start"); throw new Error("unexpected original start"); },
+    async stop() { origCalls.push("stop"); return true; },
+    async active() { origCalls.push("active"); return false; },
+    async certifiedActive() { origCalls.push("certifiedActive"); return false; },
+    async certifySurvivors() { origCalls.push("certifySurvivors"); return { certified: 0, stopped: 0 }; },
+    async reconcileOrphans() { origCalls.push("reconcileOrphans"); return { cleared: 0 }; },
+    profileDeletionBlocked() { origCalls.push("profileDeletionBlocked"); return false; },
+  };
+  return fake as unknown as Launcher;
+}
+
+function hooks(overrides: Partial<RuyipageRunnerHooks> = {}) {
+  const state = { spawns: 0, ready: 0, killed: [] as number[], pid: 4321 };
+  const base: RuyipageRunnerHooks = {
+    resolveBinary: () => ({ path: "/fake/firefox", major: 161 }),
+    spawnFirefox: () => ({ pid: state.pid }),
+    waitReady: async () => { state.ready++; },
+    isProcessAlive: async () => true,
+    stopProcess: async (pid) => { state.killed.push(pid); return true; },
+    syncUserJs: () => {},
+    ...overrides,
+  };
+  return { state, hooks: base };
+}
+
+test("non-ruyipage profiles pass straight through the wrapped launcher", async () => {
+  seedProfile("chromium-one");
+  const calls: string[] = [];
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(calls), hooks().hooks);
+  await expect(launcher.start("chromium-one")).rejects.toThrow("unexpected original start");
+  expect(await launcher.stop("chromium-one")).toBe(true);
+  expect(calls).toEqual(["start", "stop"]);
+});
+
+test("start launches ruyipage, records no firefoxOwner and keeps the BiDi port stable", async () => {
+  seedProfile("ruyi-one");
+  ruyiDir("ruyi-one");
+  let spawns = 0;
+  const { state, hooks: h } = hooks({ spawnFirefox: () => { spawns++; return { pid: 4321 }; } });
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
+  const first = await launcher.start("ruyi-one", ["--lang=zh-CN"]);
+  expect(first.port).toBeGreaterThanOrEqual(9333);
+  expect(first.ws).toBe(`ws://127.0.0.1:${first.port}/session`);
+  const row = store.getLaunch("ruyi-one")!;
+  expect(row.firefoxOwner).toBeUndefined();
+  expect(row.engine).toBe("firefox");
+  expect(spawns).toBe(1);
+  expect(state.ready).toBe(1);
+  expect(await launcher.active("ruyi-one")).toBe(true);
+  expect(await launcher.stop("ruyi-one")).toBe(true);
+  expect(store.getLaunch("ruyi-one")).toBeNull();
+  const second = await launcher.start("ruyi-one");
+  expect(spawns).toBe(2);
+  expect(second.port).toBe(first.port);
+  expect(store.getBidiPort("ruyi-one")).toBe(first.port);
+});
+
+test("concurrent starts coalesce; different launch args conflict", async () => {
+  seedProfile("ruyi-two");
+  ruyiDir("ruyi-two");
+  let releaseReady: () => void = () => {};
+  const readyGate = new Promise<void>((resolve) => { releaseReady = resolve; });
+  let spawns = 0;
+  const { hooks: h } = hooks({
+    spawnFirefox: () => { spawns++; return { pid: 5001 }; },
+    waitReady: async () => { await readyGate; },
+  });
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
+  const a = launcher.start("ruyi-two");
+  const b = launcher.start("ruyi-two");
+  await expect(launcher.start("ruyi-two", ["--headless"])).rejects.toThrow("mode_conflict");
+  expect(await launcher.active("ruyi-two")).toBe(true);
+  expect(launcher.profileDeletionBlocked("ruyi-two")).toBe(true);
+  releaseReady();
+  const [ra, rb] = await Promise.all([a, b]);
+  expect(spawns).toBe(1);
+  expect(ra.port).toBe(rb.port);
+  expect(store.listLaunches().filter((l) => l.profileId === "ruyi-two").length).toBe(1);
+});
+
+test("stop called during start waits for the spawn and terminates it", async () => {
+  seedProfile("ruyi-three");
+  ruyiDir("ruyi-three");
+  let releaseReady: () => void = () => {};
+  const readyGate = new Promise<void>((resolve) => { releaseReady = resolve; });
+  const killed: number[] = [];
+  const { hooks: h } = hooks({
+    spawnFirefox: () => ({ pid: 6001 }),
+    waitReady: async () => { await readyGate; },
+    stopProcess: async (pid) => { killed.push(pid); return true; },
+  });
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
+  const startPromise = launcher.start("ruyi-three");
+  const stopPromise = launcher.stop("ruyi-three");
+  releaseReady();
+  await startPromise;
+  expect(await stopPromise).toBe(true);
+  expect(killed).toEqual([6001]);
+  expect(store.getLaunch("ruyi-three")).toBeNull();
+});
+
+test("start failure rolls the port back to prev (or 0) and clears the launch", async () => {
+  seedProfile("ruyi-four");
+  ruyiDir("ruyi-four");
+  store.setBidiPort("ruyi-four", 9410);
+  const { hooks: h } = hooks({
+    spawnFirefox: () => ({ pid: 7001 }),
+    waitReady: async () => { throw new Error("BiDi timeout"); },
+  });
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
+  await expect(launcher.start("ruyi-four")).rejects.toThrow("BiDi timeout");
+  expect(store.getBidiPort("ruyi-four")).toBe(9410);
+  expect(store.getLaunch("ruyi-four")).toBeNull();
+  expect(launcher.profileDeletionBlocked("ruyi-four")).toBe(false);
+
+  const fresh = hooks({ waitReady: async () => { throw new Error("BiDi timeout"); } });
+  const launcher2 = wrapLauncherWithRuyipage(fakeLauncher(), fresh.hooks);
+  seedProfile("ruyi-five");
+  ruyiDir("ruyi-five");
+  await expect(launcher2.start("ruyi-five")).rejects.toThrow("BiDi timeout");
+  expect(store.getBidiPort("ruyi-five")).toBeNull();
+});
+
+test("reconcileOrphans clears dead ruyipage launches and keeps live ones", async () => {
+  seedProfile("ruyi-dead");
+  ruyiDir("ruyi-dead");
+  const alive = hooks();
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(), {
+    ...alive.hooks,
+    isProcessAlive: async (pid) => pid === 8101,
+  });
+  store.recordLaunch({ profileId: "ruyi-dead", engine: "firefox", pid: 8100, debugPort: 9401, ws: "ws://dead", startedAt: 1 });
+  seedProfile("ruyi-live");
+  ruyiDir("ruyi-live");
+  store.recordLaunch({ profileId: "ruyi-live", engine: "firefox", pid: 8101, debugPort: 9402, ws: "ws://live", startedAt: 2 });
+  const result = await launcher.reconcileOrphans();
+  expect(result.cleared).toBe(1);
+  expect(store.getLaunch("ruyi-dead")).toBeNull();
+  expect(store.getLaunch("ruyi-live")).not.toBeNull();
+});
+
+const baseEmulation: RuyipageEmulationConfig = {
+  screen_width: 1920,
+  screen_height: 1080,
+  timezone: "Asia/Shanghai",
+  language: "zh-CN",
+  language_primary: "zh-CN",
+  "geolocation.enabled": false,
+};
+
+function fakeNextUserList(payload: any) {
+  return async () => Response.json(payload);
+}
+
+const longId = "a".repeat(32);
+
+test("create: custom user_id + deterministicSeed + sidecars", async () => {
+  const dirs = join(root, "profiles", longId);
+  let calledGeo = 0;
+  const interceptor = createRuyipageInterceptor({
+    store,
+    launcher: fakeLauncher(),
+    geoipFetch: async () => { calledGeo++; return { json: async () => ({}) }; },
+    generateFpfile: async () => ({
+      fpfileContent: "navigator.userAgent:Mozilla/5.0 Firefox/161.0\ngeolocation.enabled:false\n",
+      emulation: baseEmulation,
+    }),
+    resolveBinary: () => ({ path: "/fake/firefox", major: 161 }),
+  });
+  const req = new Request("http://127.0.0.1:50400/api/v1/user/create", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      user_id: longId,
+      name: "",
+      group_id: "0",
+      domain_name: "xiaohongshu.com",
+      user_proxy_config: { proxy_host: "1.2.3.4", proxy_port: "8080", proxy_type: "http", proxy_user: "", proxy_password: "" },
+      fingerprint_config: { timezone: "Asia/Tokyo", language: "ja-JP", screen_resolution: "1920_1080" },
+      firefox_runtime: "ruyipage",
+    }),
+  });
+  const res = await interceptor(req, async () => { throw new Error("should not pass through"); });
+  const json = await res.json() as any;
+  expect(json.code).toBe(0);
+  expect(json.data.id).toBe(longId);
+  expect(calledGeo).toBe(0);
+  const profile = store.getProfile(longId)!;
+  expect(profile.fingerprintSeed).toBe(deterministicSeed(longId));
+  expect(profile.name).toBe(longId);
+  expect(profile.timezone).toBe("Asia/Tokyo");
+  expect(profile.locale).toBe("ja-JP");
+  expect(profile.proxy?.host).toBe("1.2.3.4");
+  expect(isRuyipageDir(dirs)).toBe(true);
+  const meta = readMeta(dirs)!;
+  expect(meta.lastProxyKey).toBe(proxyIdentityKey(profile.proxy));
+  expect(meta.emulation.timezone).toBe("Asia/Tokyo");
+  expect(meta.emulation["geolocation.enabled"]).toBe(false);
+  expect(readFileSync(join(dirs, "user.js"), "utf8")).toContain('user_pref("dom.file.createInChild", true);');
+  expect(existsSync(join(dirs, META))).toBe(true);
+});
+
+test("create: blank custom user id rejects existing, trashed and case-variant ids", async () => {
+  const existing = "b".repeat(32);
+  seedProfile(existing);
+  const interceptor = createRuyipageInterceptor({
+    store,
+    launcher: fakeLauncher(),
+    generateFpfile: async () => ({ fpfileContent: "x\n", emulation: baseEmulation }),
+  });
+  const mk = (id: string) => new Request("http://127.0.0.1:50400/api/v1/user/create", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ user_id: id, engine: "firefox", firefox_runtime: "ruyipage" }),
+  });
+  let res = await interceptor(mk(existing), async () => { throw new Error("no"); });
+  expect((await res.json() as any).code).toBe(-1);
+
+  res = await interceptor(mk(existing.toUpperCase()), async () => { throw new Error("no"); });
+  expect((await res.json() as any).code).toBe(-1);
+
+  const trashed = "c".repeat(32);
+  seedProfile(trashed);
+  store.trashProfile(trashed);
+  res = await interceptor(mk(trashed), async () => { throw new Error("no"); });
+  expect((await res.json() as any).code).toBe(-1);
+});
+
+test("create: non-ruyipage request passes through untouched", async () => {
+  let passed = false;
+  const interceptor = createRuyipageInterceptor({ store, launcher: fakeLauncher() });
+  const req = new Request("http://127.0.0.1:50400/api/v1/user/create", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ engine: "chromium", name: "chrome" }),
+  });
+  const res = await interceptor(req, async () => {
+    passed = true;
+    const body = await req.json() as any;
+    expect(body.name).toBe("chrome");
+    return Response.json({ code: 0, data: { id: "from-upstream" } });
+  });
+  expect(passed).toBe(true);
+  expect((await res.json() as any).data.id).toBe("from-upstream");
+});
+
+test("create: invalid timezone fails cleanly and removes the directory", async () => {
+  const id = "d".repeat(32);
+  const interceptor = createRuyipageInterceptor({
+    store,
+    launcher: fakeLauncher(),
+    generateFpfile: async () => ({ fpfileContent: "x\n", emulation: baseEmulation }),
+  });
+  const req = new Request("http://127.0.0.1:50400/api/v1/user/create", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ user_id: id, name: "x", fingerprint_config: { timezone: "Not/AZone" }, firefox_runtime: "ruyipage" }),
+  });
+  const res = await interceptor(req, async () => { throw new Error("no"); });
+  expect((await res.json() as any).code).toBe(-1);
+  expect(existsSync(join(root, "profiles", id))).toBe(false);
+});
+
+test("create: explicit timezone/locale are backfilled after attachTimezones and survive", async () => {
+  const id = "e".repeat(32);
+  const interceptor = createRuyipageInterceptor({
+    store,
+    launcher: fakeLauncher(),
+    generateFpfile: async (_args) => {
+      return { fpfileContent: "x\n", emulation: { ...baseEmulation, timezone: "America/New_York", language: "en-US" } };
+    },
+  });
+  const req = new Request("http://127.0.0.1:50400/api/v1/user/create", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      user_id: id,
+      name: "explicit",
+      firefox_runtime: "ruyipage",
+      fingerprint_config: { timezone: "Europe/Berlin", language: "de-DE" },
+    }),
+  });
+  const res = await interceptor(req, async () => { throw new Error("no"); });
+  expect((await res.json() as any).code).toBe(0);
+  const profile = store.getProfile(id)!;
+  expect(profile.timezone).toBe("Europe/Berlin");
+  expect(profile.locale).toBe("de-DE");
+  const meta = readMeta(join(root, "profiles", id))!;
+  expect(meta.emulation.timezone).toBe("Europe/Berlin");
+  expect(meta.emulation.language).toBe("de-DE");
+});
+
+test("list enriches profiles with user_proxy_config, firefox_runtime and fingerprint_config", async () => {
+  const id = "f".repeat(32);
+  const profile = seedProfile(id, {
+    proxy: { type: "http", host: "9.9.9.9", port: "3128", user: "u", pass: "p" },
+    timezone: "Asia/Shanghai",
+  });
+  ruyiDir(id, { timezone: "Asia/Shanghai" });
+  const interceptor = createRuyipageInterceptor({ store, launcher: fakeLauncher() });
+  const res = await interceptor(
+    new Request(`http://127.0.0.1:50400/api/v1/user/list?user_id=${id}`, { method: "GET" }),
+    fakeNextUserList({ code: 0, data: { list: [{ user_id: id, name: "x" }] } }),
+  );
+  const json = await res.json() as any;
+  const item = json.data.list[0];
+  expect(item.user_proxy_config).toEqual({
+    proxy_soft: "other",
+    proxy_type: profile.proxy!.type,
+    proxy_host: "9.9.9.9",
+    proxy_port: "3128",
+    proxy_user: "u",
+    proxy_password: "p",
+  });
+  expect(item.firefox_runtime).toBe("ruyipage");
+  expect(item.engine).toBe("firefox");
+  expect(item.fingerprint_config.timezone).toBe("Asia/Shanghai");
+  expect(item.fingerprint_config.screen_width).toBe(1920);
+});
+
+test("update clones the request before next() so the body survives and metadata refreshes", async () => {
+  const id = "g".repeat(32);
+  const oldProxy = { type: "http" as const, host: "1.1.1.1", port: "8080", user: "", pass: "" };
+  seedProfile(id, { proxy: oldProxy });
+  const dir = ruyiDir(id, { "geolocation.enabled": true, "geolocation.latitude": 1, "geolocation.longitude": 2 });
+  writeMetaAtomic(dir, {
+    version: 1,
+    lastProxyKey: proxyIdentityKey(oldProxy),
+    emulation: { ...baseEmulation, "geolocation.enabled": true, "geolocation.latitude": 1, "geolocation.longitude": 2 },
+  });
+  const interceptor = createRuyipageInterceptor({ store, launcher: fakeLauncher() });
+  const req = new Request("http://127.0.0.1:50400/api/v1/user/update", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ user_id: id, name: "renamed", user_proxy_config: { proxy_soft: "no_proxy" } }),
+  });
+  const res = await interceptor(req, async () => {
+    const body = await req.json() as any; // original handler consumes the body
+    expect(body.user_id).toBe(id);
+    store.upsertProfile({ ...store.getProfile(id)!, name: "renamed", proxy: null });
+    return Response.json({ code: 0, msg: "success", data: {} });
+  });
+  expect((await res.json() as any).code).toBe(0);
+  const meta = readMeta(dir)!;
+  expect(meta.lastProxyKey).toBe(proxyIdentityKey(null));
+  expect(meta.emulation["geolocation.enabled"]).toBe(false);
+  expect(meta.emulation["geolocation.latitude"]).toBeUndefined();
+});
+
+test("browser/start response gains firefox_runtime and fingerprint_config for ruyipage profiles", async () => {
+  const id = "h".repeat(32);
+  seedProfile(id);
+  ruyiDir(id, { timezone: "Asia/Shanghai" });
+  const interceptor = createRuyipageInterceptor({ store, launcher: fakeLauncher() });
+  const res = await interceptor(
+    new Request(`http://127.0.0.1:50400/api/v1/browser/start?user_id=${id}`, { method: "GET" }),
+    async () => Response.json({ code: 0, data: { ws: { puppeteer: "ws://127.0.0.1:9400/session" }, debug_port: "9400" } }),
+  );
+  const json = await res.json() as any;
+  expect(json.data.firefox_runtime).toBe("ruyipage");
+  expect(json.data.fingerprint_config.timezone).toBe("Asia/Shanghai");
+  expect(json.data.debug_port).toBe("9400");
+});
