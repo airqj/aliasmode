@@ -21,6 +21,7 @@ export {
   generateRuyipageFpfileViaPython,
   mergeUserJs,
   syncRuyipageUserJs,
+  normalizeRuyipageExtraArgs,
   buildRuyipageLaunchArgs,
   spawnRuyipageFirefox,
   waitForRuyipageBidiReady,

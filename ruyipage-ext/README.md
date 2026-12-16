@@ -22,3 +22,15 @@
 
 - 不读写 BES 数据库；不修改超时/身份门禁；不改 `server.ts` 启动与 `active` 逻辑。
 - `ruyipage-meta.json` 由本扩展独占写入；上游不解析 `fpfile.txt`。
+
+## 已知限制
+
+1. 原生 Web UI 列表中 RuyiPage 环境展示的 UA/指纹摘要来自 `profiles.sqlite` 中的占位 Camoufox 配置，真实生效指纹以 `<profileDir>/fpfile.txt` 与 `ruyipage-meta.json` 为准。
+2. `/api/v1/browser/cookies`、MCP 与内置 Playwright 脚本能力对 RuyiPage 环境不可用（RuyiPage 直启不挂 `firefoxOwner` sidecar）；Cookie 与页面自动化统一走 WebDriver BiDi（`ws.puppeteer` / `debug_port`）。
+
+## 合并上游（`git merge/rebase`）必查契约点
+
+每次合并上游更新后运行 `bun run typecheck && bun test`，并重点确认以下上游契约未发生破坏性变更：
+- `Launcher`：`start`、`stop`、`active`、`certifiedActive`、`certifySurvivors`、`reconcileOrphans`、`profileDeletionBlocked`、`userDataDir`、`bidiPortRange`
+- `ProfileStore`：`recordLaunch`、`clearLaunch`、`getBidiPort`、`setBidiPort`、`bidiPortsExcept`、`getLaunch`、`listLaunches`、`getProfile`、`isTrashed`、`hasCaseVariant`、`upsertProfile`
+- 辅助模块：`buildNewProfile` / `generateId`（`create.ts`）、`startProxyRelay`（`proxy-relay.ts`）、`allocatePort`（`ports.ts`）、`server.ts` 中 `firefoxConnectFields` 在无 `firefoxOwner` 时仍走 `store.getBidiPort` 分支

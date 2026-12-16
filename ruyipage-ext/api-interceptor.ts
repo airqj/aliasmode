@@ -343,7 +343,7 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       syncRuyipageUserJs(profileDir, needsRuyiRelay(profile.proxy) ? null : profile.proxy);
 
       deps.store.upsertProfile(profile);
-      return ok({ id: finalId });
+      return ok({ id: finalId, user_id: finalId, name: profile.name });
     } catch (error) {
       if (dir) rmSync(dir, { recursive: true, force: true });
       return fail(errorMessage(error));

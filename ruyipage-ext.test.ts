@@ -14,6 +14,7 @@ import {
   buildRuyipageLaunchArgs,
   createRuyipageInterceptor,
   disableStaleGeolocation,
+  effectiveRuyipageProxy,
   isRuyipageDir,
   mergeUserJs,
   readMeta,
@@ -201,7 +202,8 @@ test("start launches ruyipage, records no firefoxOwner and keeps the BiDi port s
   const { state, hooks: h } = hooks({ spawnFirefox: () => { spawns++; return { pid: 4321 }; } });
   const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
   const first = await launcher.start("ruyi-one", ["--lang=zh-CN"]);
-  expect(first.port).toBeGreaterThanOrEqual(9333);
+  expect(first.port).toBeGreaterThanOrEqual(15000);
+  expect(first.port).toBeLessThanOrEqual(19999);
   expect(first.ws).toBe(`ws://127.0.0.1:${first.port}/session`);
   const row = store.getLaunch("ruyi-one")!;
   expect(row.firefoxOwner).toBeUndefined();
@@ -228,8 +230,8 @@ test("concurrent starts coalesce; different launch args conflict", async () => {
     waitReady: async () => { await readyGate; },
   });
   const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
-  const a = launcher.start("ruyi-two");
-  const b = launcher.start("ruyi-two");
+  const a = launcher.start("ruyi-two", ["--remote-debugging-port=54001"]);
+  const b = launcher.start("ruyi-two", ["--remote-debugging-port=54002", "--width", "1280"]);
   await expect(launcher.start("ruyi-two", ["--headless"])).rejects.toThrow("mode_conflict");
   expect(await launcher.active("ruyi-two")).toBe(true);
   expect(launcher.profileDeletionBlocked("ruyi-two")).toBe(true);
@@ -264,14 +266,14 @@ test("stop called during start waits for the spawn and terminates it", async () 
 test("start failure rolls the port back to prev (or 0) and clears the launch", async () => {
   seedProfile("ruyi-four");
   ruyiDir("ruyi-four");
-  store.setBidiPort("ruyi-four", 9410);
+  store.setBidiPort("ruyi-four", 15410);
   const { hooks: h } = hooks({
     spawnFirefox: () => ({ pid: 7001 }),
     waitReady: async () => { throw new Error("BiDi timeout"); },
   });
   const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
   await expect(launcher.start("ruyi-four")).rejects.toThrow("BiDi timeout");
-  expect(store.getBidiPort("ruyi-four")).toBe(9410);
+  expect(store.getBidiPort("ruyi-four")).toBe(15410);
   expect(store.getLaunch("ruyi-four")).toBeNull();
   expect(launcher.profileDeletionBlocked("ruyi-four")).toBe(false);
 
@@ -522,4 +524,116 @@ test("browser/start response gains firefox_runtime and fingerprint_config for ru
   expect(json.data.firefox_runtime).toBe("ruyipage");
   expect(json.data.fingerprint_config.timezone).toBe("Asia/Shanghai");
   expect(json.data.debug_port).toBe("9400");
+});
+
+test("effectiveRuyipageProxy converts authenticated socks5 proxy to local http relay", () => {
+  const effective = effectiveRuyipageProxy(
+    { type: "socks5", host: "1.2.3.4", port: "1080", user: "u", pass: "p" },
+    { port: 43111, close() {} },
+  );
+  expect(effective).toEqual({
+    type: "http",
+    host: "127.0.0.1",
+    port: "43111",
+    user: "",
+    pass: "",
+  });
+  const js = mergeUserJs("", effective);
+  expect(js).toContain('pref("network.proxy.http", "127.0.0.1");');
+  expect(js).toContain('pref("network.proxy.http_port", 43111);');
+  expect(js).not.toContain('pref("network.proxy.socks"');
+});
+
+test("certifySurvivors counts live ruyipage once and stops survivor if auth relay cannot rebind", async () => {
+  seedProfile("ruyi-survive-ok");
+  ruyiDir("ruyi-survive-ok");
+  store.recordLaunch({
+    profileId: "ruyi-survive-ok",
+    engine: "firefox",
+    pid: 9101,
+    debugPort: 15101,
+    ws: "ws://127.0.0.1:15101/session",
+    startedAt: 100,
+    binaryPath: "/bin/firefox",
+    binarySha256: "ruyipage",
+    personaDigest: "ruyipage",
+    headless: false,
+  });
+
+  seedProfile("ruyi-survive-no-relay", {
+    proxy: { type: "socks5", host: "1.2.3.4", port: "1080", user: "u", pass: "p" },
+  });
+  ruyiDir("ruyi-survive-no-relay");
+  store.recordLaunch({
+    profileId: "ruyi-survive-no-relay",
+    engine: "firefox",
+    pid: 9102,
+    debugPort: 15102,
+    ws: "ws://127.0.0.1:15102/session",
+    startedAt: 100,
+    binaryPath: "/bin/firefox",
+    binarySha256: "ruyipage",
+    personaDigest: "ruyipage",
+    headless: false,
+    // relayPort omitted -> cannot rebind
+  });
+
+  // Also seed a non-ruyipage row so origCertifySurvivors runs and we verify no double count
+  seedProfile("chrome-survive");
+  mkdirSync(join(root, "profiles", "chrome-survive"), { recursive: true });
+  store.recordLaunch({
+    profileId: "chrome-survive",
+    engine: "chromium",
+    pid: 9103,
+    debugPort: 9503,
+    ws: "ws://127.0.0.1:9503/devtools",
+    startedAt: 100,
+    binaryPath: "/bin/chrome",
+    binarySha256: "abc",
+    personaDigest: "def",
+    headless: false,
+  });
+
+  const stoppedPids: number[] = [];
+  const { hooks: h } = hooks({
+    isProcessAlive: async () => true,
+    stopProcess: async (pid) => { stoppedPids.push(pid); return true; },
+  });
+  const baseLauncher = fakeLauncher();
+  baseLauncher.certifySurvivors = async () => ({
+    certified: store.listLaunches().length, // simulates upstream scanning all rows including ruyipage
+    stopped: 0,
+  });
+  const launcher = wrapLauncherWithRuyipage(baseLauncher, h);
+  const res = await launcher.certifySurvivors();
+  expect(res).toEqual({ certified: 2, stopped: 1 });
+  expect(stoppedPids).toEqual([9102]);
+  expect(store.getLaunch("ruyi-survive-no-relay")).toBeNull();
+  expect(store.getLaunch("ruyi-survive-ok")).not.toBeNull();
+});
+
+test("create response returns id, user_id and name", async () => {
+  const id = "k".repeat(32);
+  const interceptor = createRuyipageInterceptor({
+    store,
+    launcher: fakeLauncher(),
+    generateFpfile: async () => ({ fpfileContent: "x\n", emulation: baseEmulation }),
+  });
+  const req = new Request("http://127.0.0.1:50400/api/v1/user/create", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      user_id: id,
+      name: "my-ruyi-profile",
+      firefox_runtime: "ruyipage",
+    }),
+  });
+  const res = await interceptor(req, async () => { throw new Error("no"); });
+  const json = await res.json() as any;
+  expect(json.code).toBe(0);
+  expect(json.data).toEqual({
+    id,
+    user_id: id,
+    name: "my-ruyi-profile",
+  });
 });

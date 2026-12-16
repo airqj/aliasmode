@@ -126,21 +126,55 @@ function findPython(env: NodeJS.ProcessEnv): string | null {
 }
 
 const PYTHON_FP_SCRIPT = String.raw`
-import dataclasses, json, os, random, sys, tempfile
+import dataclasses, json, os, random, re, sys, tempfile
 from pathlib import Path
 
 spec = json.loads(sys.stdin.read())
 
 from ruyipage._fingerprint import builder as _builder
 
+TIMEZONE_COUNTRY_FALLBACK = {
+    "Asia/Shanghai": "CN",
+    "Asia/Chongqing": "CN",
+    "Asia/Harbin": "CN",
+    "Asia/Urumqi": "CN",
+    "Asia/Hong_Kong": "HK",
+    "Asia/Macau": "MO",
+    "Asia/Taipei": "TW",
+    "Asia/Tokyo": "JP",
+    "Asia/Seoul": "KR",
+    "Asia/Singapore": "SG",
+    "Europe/London": "GB",
+    "Europe/Berlin": "DE",
+    "Europe/Paris": "FR",
+    "America/New_York": "US",
+    "America/Chicago": "US",
+    "America/Denver": "US",
+    "America/Los_Angeles": "US",
+}
+LANG_COUNTRY_FALLBACK = {
+    "zh": "CN",
+    "ja": "JP",
+    "ko": "KR",
+    "de": "DE",
+    "fr": "FR",
+}
+
 profile_id = str(spec.get("profileId") or "new-profile")
-timezone = str(spec.get("timezone") or "UTC")
-locale = str(spec.get("locale") or "en-US")
+timezone = str(spec.get("timezone") or "UTC").strip() or "UTC"
+locale = str(spec.get("locale") or "en-US").strip().replace("_", "-") or "en-US"
+has_proxy = bool(spec.get("hasProxy"))
+
 country = ""
 if "-" in locale:
-    tail = locale.split("-")[-1]
-    if len(tail) == 2 and tail.isalpha():
-        country = tail.upper()
+    for part in reversed(locale.split("-")[1:]):
+        if len(part) == 2 and part.isalpha():
+            country = part.upper()
+            break
+if not country:
+    primary_subtag = locale.split("-")[0].lower()
+    country = TIMEZONE_COUNTRY_FALLBACK.get(timezone) or LANG_COUNTRY_FALLBACK.get(primary_subtag, "")
+
 firefox_major = spec.get("firefoxMajor")
 if not firefox_major:
     firefox_major = 161
@@ -159,7 +193,12 @@ geo = _builder.GeoInfo(
 
 rng = random.Random(f"aliasmode-fp:{profile_id}")
 fp = _builder.pick_fingerprint(geo, firefox_version=int(firefox_major), rng=rng)
-fp = dataclasses.replace(fp, language_primary=locale)
+base_lang = locale.split("-")[0].lower()
+if fp.language_primary.lower() != locale.lower():
+    accept_language = f"{locale},{base_lang};q=0.9,en-US;q=0.8,en;q=0.7" if base_lang != "en" else (
+        f"{locale},en;q=0.9" if "-" in locale else "en-US,en;q=0.9"
+    )
+    fp = dataclasses.replace(fp, language_primary=locale, accept_language=accept_language)
 
 with tempfile.TemporaryDirectory(prefix="aliasmode-ruyipage-") as tmp:
     fpfile = Path(tmp) / "fpfile.txt"
@@ -167,11 +206,24 @@ with tempfile.TemporaryDirectory(prefix="aliasmode-ruyipage-") as tmp:
         str(fpfile),
         geo,
         fp,
+        webrtc_ice_proxy_only=True if has_proxy else None,
         geolocation_enabled=False,
         geolocation_permission="prompt",
         canvas_mode="pixel",
+        extra={"touch.maxTouchPoints": "0"},
     )
-    content = fpfile.read_text(encoding="utf-8", errors="replace")
+    raw_content = fpfile.read_text(encoding="utf-8", errors="replace")
+
+# 剥离离线占位 (0.0, 0.0) 地理坐标行，只保留 geolocation.enabled:false 与 permission
+DROP_PLACEHOLDER_GEO_RE = re.compile(
+    r"^\s*geolocation\.(?:latitude|longitude|accuracy|altitude|altitudeAccuracy|heading|speed|timestamp)\s*:.*$",
+    re.MULTILINE,
+)
+content_lines = [
+    line for line in raw_content.splitlines()
+    if not DROP_PLACEHOLDER_GEO_RE.match(line)
+]
+content = "\n".join(content_lines) + "\n"
 
 width, height = spec.get("screen") or [1920, 1080]
 emulation = {
@@ -187,7 +239,7 @@ print(json.dumps({"fpfileContent": content, "emulation": emulation}, ensure_asci
 `;
 
 function parseScreen(screen: string | undefined): [number, number] {
-  const text = String(screen ?? "").trim().toLowerCase().replace(/x/g, "x");
+  const text = String(screen ?? "").trim().toLowerCase().replace(/_/g, "x");
   const match = text.match(/^(\d+)\s*x\s*(\d+)$/);
   if (!match) return [1920, 1080];
   const clamp = (n: number) => Math.min(7680, Math.max(320, n));
@@ -202,7 +254,6 @@ export async function generateRuyipageFpfileViaPython(a: {
   timezone?: string;
   locale?: string;
 }): Promise<{ fpfileContent: string; emulation: RuyipageEmulationConfig }> {
-  void a.proxy;
   const python = findPython(process.env);
   if (!python) throw new Error("no python interpreter found for ruyipage fpfile generation (set RUYIPAGE_PYTHON_PATH)");
   const [width, height] = parseScreen(a.screen);
@@ -212,6 +263,7 @@ export async function generateRuyipageFpfileViaPython(a: {
     locale: a.locale || "en-US",
     screen: [width, height],
     firefoxMajor: a.firefoxMajor,
+    hasProxy: Boolean(a.proxy),
   };
   const proc = Bun.spawn([python, "-c", PYTHON_FP_SCRIPT], {
     stdin: "pipe",
@@ -308,14 +360,10 @@ export function syncRuyipageUserJs(userDataDir: string, effectiveProxy: ProxySpe
   writeFileAtomic(path, mergeUserJs(existing, effectiveProxy));
 }
 
-export function buildRuyipageLaunchArgs(a: {
-  userDataDir: string;
-  fpfilePath: string;
-  bidiPort: number;
-  extraArgs: string[];
-}): string[] {
+/** Strip CLI flags owned by RuyiPage or unsupported by Firefox 161 so both launch and in-flight coalescing agree. */
+export function normalizeRuyipageExtraArgs(extraArgs: string[] = []): string[] {
   const extra: string[] = [];
-  const rawExtra = a.extraArgs ?? [];
+  const rawExtra = extraArgs ?? [];
   for (let i = 0; i < rawExtra.length; i++) {
     const arg = rawExtra[i]!;
     const next = rawExtra[i + 1];
@@ -331,6 +379,16 @@ export function buildRuyipageLaunchArgs(a: {
     if (arg.startsWith("--width=") || arg.startsWith("--height=")) continue;
     extra.push(arg);
   }
+  return extra;
+}
+
+export function buildRuyipageLaunchArgs(a: {
+  userDataDir: string;
+  fpfilePath: string;
+  bidiPort: number;
+  extraArgs: string[];
+}): string[] {
+  const extra = normalizeRuyipageExtraArgs(a.extraArgs);
   return [
     "-profile", a.userDataDir,
     `--fpfile=${a.fpfilePath}`,

@@ -198,8 +198,8 @@ async function handleAutomationRequest(
 ): Promise<Response> {
   const { launcher, store } = opts;
   const inner = () => handleAutomationRequestInner(req, opts, lifecycle);
-  // Cloud owns the roster and browser control; RuyiPage integration stays local.
-  if (opts.cloudBrowser) return inner();
+  // Remote hub and Cloud own the roster and browser control; RuyiPage integration stays local.
+  if (opts.remote || opts.cloudBrowser) return inner();
   return ruyipageInterceptorFor(launcher, store)(req, inner);
 }
 

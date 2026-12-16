@@ -25,6 +25,7 @@ import {
 import {
   buildRuyipageLaunchArgs,
   isRuyipageProcessAlive,
+  normalizeRuyipageExtraArgs,
   resolveRuyipageFirefoxBinary,
   spawnRuyipageFirefox,
   stopRuyipageProcess,
@@ -64,7 +65,8 @@ export function needsRuyiRelay(proxy: ProxySpec | null): boolean {
 
 export function effectiveRuyipageProxy(proxy: ProxySpec | null, relay: ProxyRelay | null): ProxySpec | null {
   if (!relay || !proxy) return proxy;
-  return { type: proxy.type, host: "127.0.0.1", port: String(relay.port), user: "", pass: "" };
+  // startProxyRelay exposes a local unauthenticated HTTP/CONNECT proxy even when upstream is SOCKS5.
+  return { type: "http", host: "127.0.0.1", port: String(relay.port), user: "", pass: "" };
 }
 
 export interface RuyipageLauncherInternals {
@@ -80,6 +82,9 @@ export function wrapLauncherWithRuyipage(
   const runner: RuyipageRunnerHooks = { ...DEFAULT_HOOKS, ...hooks };
   const store = (launcher as unknown as { store: ProfileStore }).store;
   const dirOf = (id: string) => launcher.userDataDir(id);
+  const bidiPortRange =
+    (launcher as unknown as { bidiPortRange?: { start: number; end: number } }).bidiPortRange
+    ?? { start: 15000, end: 19999 };
 
   const startsInFlight = new Map<string, StartEntry>();
   const stopsInFlight = new Map<string, Promise<boolean>>();
@@ -138,6 +143,7 @@ export function wrapLauncherWithRuyipage(
 
     const prevPort = store.getBidiPort(id);
     const port = allocatePort({
+      ...bidiPortRange,
       inUse: store.bidiPortsExcept(id),
       preferred: prevPort ?? undefined,
     });
@@ -213,7 +219,7 @@ export function wrapLauncherWithRuyipage(
   ): Promise<LaunchStartResult> => {
     if (!isRuyipageDir(dirOf(id))) return origStart(id, launchArgs, opts);
 
-    const argsKey = JSON.stringify(launchArgs ?? []) + "|" + String(!!opts.headless);
+    const argsKey = JSON.stringify(normalizeRuyipageExtraArgs(launchArgs ?? [])) + "|" + String(!!opts.headless);
     const inflight = startsInFlight.get(id);
     if (inflight) {
       if (inflight.argsKey !== argsKey) {
@@ -292,33 +298,83 @@ export function wrapLauncherWithRuyipage(
   };
 
   launcher.certifySurvivors = async () => {
-    let certified = 0;
-    let stopped = 0;
+    let stoppedBeforeUpstream = 0;
+    let hasNonRuyipage = false;
+    let ruyipageCertified = 0;
     for (const launch of store.listLaunches()) {
-      if (!isRuyipageDir(dirOf(launch.profileId))) continue;
-      const alive = await runner.isProcessAlive(launch.pid, launch.userDataDir || dirOf(launch.profileId), launch.debugPort);
-      if (alive && launch.binaryPath && launch.binarySha256 && launch.personaDigest) {
-        certified++;
-      } else {
-        if (alive) await runner.stopProcess(launch.pid, launch.userDataDir || dirOf(launch.profileId)).catch(() => false);
+      if (!isRuyipageDir(dirOf(launch.profileId))) {
+        hasNonRuyipage = true;
+        continue;
+      }
+      const dir = launch.userDataDir || dirOf(launch.profileId);
+      const alive = await runner.isProcessAlive(launch.pid, dir, launch.debugPort);
+      if (!alive || !launch.binaryPath || !launch.binarySha256 || !launch.personaDigest) {
+        if (alive) await runner.stopProcess(launch.pid, dir).catch(() => false);
         store.clearLaunch(launch.profileId);
         closeRelay(launch.profileId);
-        stopped++;
+        stoppedBeforeUpstream++;
+        continue;
       }
+      // Re-bind the loopback auth relay on the exact port the surviving Firefox still points at.
+      const profile = store.getProfile(launch.profileId);
+      if (profile && needsRuyiRelay(profile.proxy) && profile.proxy && !relays.has(launch.profileId)) {
+        if (!launch.relayPort) {
+          await runner.stopProcess(launch.pid, dir).catch(() => false);
+          store.clearLaunch(launch.profileId);
+          stoppedBeforeUpstream++;
+          continue;
+        }
+        try {
+          const upstream = profile.proxy;
+          const rebound = await startProxyRelay(
+            {
+              type: upstream.type === "socks5" ? "socks5" : "http",
+              host: upstream.host,
+              port: Number(upstream.port),
+              user: upstream.user,
+              pass: upstream.pass,
+            },
+            { port: launch.relayPort },
+          );
+          relays.set(launch.profileId, rebound);
+        } catch {
+          await runner.stopProcess(launch.pid, dir).catch(() => false);
+          store.clearLaunch(launch.profileId);
+          closeRelay(launch.profileId);
+          stoppedBeforeUpstream++;
+          continue;
+        }
+      }
+      ruyipageCertified++;
     }
+    if (!hasNonRuyipage) {
+      return { certified: ruyipageCertified, stopped: stoppedBeforeUpstream };
+    }
+    // Upstream certifySurvivors re-scans store.listLaunches() and calls this.certifiedActive()
+    // on remaining RuyiPage rows, so subtract ruyipageCertified to avoid double-counting.
     const rest = await origCertifySurvivors();
-    return { certified: rest.certified + certified, stopped: rest.stopped + stopped };
+    return {
+      certified: Math.max(0, rest.certified - ruyipageCertified) + ruyipageCertified,
+      stopped: rest.stopped + stoppedBeforeUpstream,
+    };
   };
 
   launcher.reconcileOrphans = async () => {
     let cleared = 0;
+    let hasNonRuyipage = false;
     for (const launch of store.listLaunches()) {
-      if (!isRuyipageDir(dirOf(launch.profileId))) continue;
+      if (!isRuyipageDir(dirOf(launch.profileId))) {
+        hasNonRuyipage = true;
+        continue;
+      }
       const alive = await runner.isProcessAlive(launch.pid, launch.userDataDir || dirOf(launch.profileId), launch.debugPort);
       if (alive) continue;
       closeRelay(launch.profileId);
       store.clearLaunch(launch.profileId);
       cleared++;
+    }
+    if (!hasNonRuyipage) {
+      return { cleared };
     }
     const rest = await origReconcileOrphans();
     return { cleared: rest.cleared + cleared };
