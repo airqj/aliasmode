@@ -272,9 +272,8 @@ async function handleAutomationRequestInner(
   return handleRequest(req, launcher, store, lifecycle);
 }
 
-export function serveAutomationApi(opts: Omit<DashboardServerOptions, "hostname">) {
-  const { port = 50400 } = opts;
-  const hostname = "127.0.0.1";
+export function serveAutomationApi(opts: DashboardServerOptions) {
+  const { port = 50400, hostname = "127.0.0.1" } = opts;
   const log = opts.log ?? ((m) => console.log(`[aliasmode] ${m}`));
   const admission = opts.lifecycleAdmission ?? new LifecycleAdmissionController(opts.lifecycleAdmissionOptions);
   const lifecycle = { admission };
@@ -303,7 +302,7 @@ export function serveAutomationApi(opts: Omit<DashboardServerOptions, "hostname"
   }
 }
 
-export function serveDesktopAutomationApi(opts: Omit<DashboardServerOptions, "hostname" | "port">) {
+export function serveDesktopAutomationApi(opts: Omit<DashboardServerOptions, "port">) {
   try {
     return serveAutomationApi({ ...opts, port: 50400 });
   } catch {

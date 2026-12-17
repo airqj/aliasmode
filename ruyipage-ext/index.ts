@@ -42,3 +42,21 @@ export {
   createRuyipageInterceptor,
   type RuyipageInterceptorDeps,
 } from "./api-interceptor.ts";
+export {
+  PortForwarder,
+  RuyipagePortForwards,
+  ruyipagePortForwards,
+  detectLanIpv4,
+  isLocalIpv4,
+  isLoopbackHostname,
+  normalizePublicHost,
+  setRuyipagePublicHost,
+  resolveRuyipageForwardTarget,
+  rewriteHostHeader,
+  rewriteLoopbackWsUrl,
+  debugPortFromPayload,
+  type PortForwarderOptions,
+  type RuyipageForwardTarget,
+  type RuyipageForwardEndpoint,
+  type EnsureForwardOptions,
+} from "./port-forwarder.ts";

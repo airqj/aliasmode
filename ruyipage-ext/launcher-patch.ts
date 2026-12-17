@@ -33,6 +33,7 @@ import {
   waitForRuyipageBidiReady,
   type RuyipageBinary,
 } from "./process-runner.ts";
+import { ruyipagePortForwards } from "./port-forwarder.ts";
 
 export interface RuyipageRunnerHooks {
   resolveBinary: () => RuyipageBinary;
@@ -89,6 +90,7 @@ export function wrapLauncherWithRuyipage(
   const startsInFlight = new Map<string, StartEntry>();
   const stopsInFlight = new Map<string, Promise<boolean>>();
   const relays = new Map<string, ProxyRelay>((launcher as unknown as Partial<RuyipageLauncherInternals>).__ruyipageRelays ?? []);
+  const forwards = ruyipagePortForwards(launcher);
 
   (launcher as unknown as RuyipageLauncherInternals).__ruyipageStartsInFlight = startsInFlight;
   (launcher as unknown as RuyipageLauncherInternals).__ruyipageStopsInFlight = stopsInFlight;
@@ -126,6 +128,7 @@ export function wrapLauncherWithRuyipage(
     const alive = await runner.isProcessAlive(launch.pid, launch.userDataDir || dirOf(id), launch.debugPort);
     if (alive) return launch;
     closeRelay(id);
+    await forwards.close(id);
     store.clearLaunch(id);
     return null;
   }
@@ -162,6 +165,7 @@ export function wrapLauncherWithRuyipage(
     const stderrLogPath = join(tmpdir(), `aliasmode-ruyipage-${id}.log`);
     try {
       closeRelay(id);
+      await forwards.close(id);
       if (needsRuyiRelay(profile.proxy) && profile.proxy) {
         const upstream = profile.proxy;
         relay = await startProxyRelay({
@@ -207,6 +211,7 @@ export function wrapLauncherWithRuyipage(
       if (pid !== null) await runner.stopProcess(pid, dir).catch(() => false);
       store.clearLaunch(id);
       closeRelay(id);
+      await forwards.close(id);
       store.setBidiPort(id, prevPort ?? 0);
       throw error;
     }
@@ -269,6 +274,7 @@ export function wrapLauncherWithRuyipage(
       }
       store.clearLaunch(id);
       closeRelay(id);
+      await forwards.close(id);
       return true;
     })();
     stopsInFlight.set(id, stopPromise);
@@ -293,7 +299,7 @@ export function wrapLauncherWithRuyipage(
   };
 
   launcher.profileDeletionBlocked = (id: string): boolean => {
-    if (startsInFlight.has(id) || stopsInFlight.has(id) || relays.has(id)) return true;
+    if (startsInFlight.has(id) || stopsInFlight.has(id) || relays.has(id) || forwards.hasActive(id)) return true;
     return origProfileDeletionBlocked(id);
   };
 
@@ -312,6 +318,7 @@ export function wrapLauncherWithRuyipage(
         if (alive) await runner.stopProcess(launch.pid, dir).catch(() => false);
         store.clearLaunch(launch.profileId);
         closeRelay(launch.profileId);
+        await forwards.close(launch.profileId);
         stoppedBeforeUpstream++;
         continue;
       }
@@ -321,6 +328,7 @@ export function wrapLauncherWithRuyipage(
         if (!launch.relayPort) {
           await runner.stopProcess(launch.pid, dir).catch(() => false);
           store.clearLaunch(launch.profileId);
+          await forwards.close(launch.profileId);
           stoppedBeforeUpstream++;
           continue;
         }
@@ -341,6 +349,7 @@ export function wrapLauncherWithRuyipage(
           await runner.stopProcess(launch.pid, dir).catch(() => false);
           store.clearLaunch(launch.profileId);
           closeRelay(launch.profileId);
+          await forwards.close(launch.profileId);
           stoppedBeforeUpstream++;
           continue;
         }
@@ -370,6 +379,7 @@ export function wrapLauncherWithRuyipage(
       const alive = await runner.isProcessAlive(launch.pid, launch.userDataDir || dirOf(launch.profileId), launch.debugPort);
       if (alive) continue;
       closeRelay(launch.profileId);
+      await forwards.close(launch.profileId);
       store.clearLaunch(launch.profileId);
       cleared++;
     }

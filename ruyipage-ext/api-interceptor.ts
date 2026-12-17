@@ -37,6 +37,15 @@ import {
   syncRuyipageUserJs,
   type RuyipageBinary,
 } from "./process-runner.ts";
+import {
+  debugPortFromPayload,
+  resolveRuyipageForwardTarget,
+  rewriteLoopbackWsUrl,
+  ruyipagePortForwards,
+  type EnsureForwardOptions,
+  type RuyipageForwardEndpoint,
+  type RuyipageForwardTarget,
+} from "./port-forwarder.ts";
 
 type GeoipFetch = (url: string, init: RequestInit) => Promise<{ json(): Promise<any> }>;
 
@@ -48,6 +57,13 @@ export interface RuyipageInterceptorDeps {
   geoipFetch?: GeoipFetch;
   generateFpfile?: typeof generateRuyipageFpfileViaPython;
   resolveBinary?: () => RuyipageBinary;
+  resolveForwardTarget?: (req: Request) => RuyipageForwardTarget | null;
+  ensureForwarder?: (
+    profileId: string,
+    target: RuyipageForwardTarget,
+    targetPort: number,
+    opts?: EnsureForwardOptions,
+  ) => Promise<RuyipageForwardEndpoint | null>;
 }
 
 function isObject(value: unknown): value is Record<string, any> {
@@ -201,6 +217,12 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
   const creatingIds = new Set<string>();
   const generateFpfile = deps.generateFpfile ?? generateRuyipageFpfileViaPython;
   const resolveBinary = deps.resolveBinary ?? (() => resolveRuyipageFirefoxBinary());
+  const resolveTarget =
+    deps.resolveForwardTarget ?? ((req: Request) => resolveRuyipageForwardTarget(new URL(req.url).hostname));
+  const ensureForward =
+    deps.ensureForwarder
+    ?? ((profileId, target, targetPort, opts) =>
+      ruyipagePortForwards(deps.launcher).ensure(profileId, target, targetPort, opts));
   const dirOf = (id: string) => deps.launcher.userDataDir(id);
 
   async function handleCreate(req: Request, next: () => Promise<Response>): Promise<Response> {
@@ -433,7 +455,62 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
     return Response.json(payload, { status: res.status });
   }
 
-  async function handleBrowserStart(url: URL, next: () => Promise<Response>): Promise<Response> {
+  async function applyLanForwarding(
+    req: Request,
+    profileId: string,
+    payload: Record<string, any>,
+  ): Promise<Record<string, any> | Response> {
+    const data = payload.data;
+    if (!isObject(data)) return payload;
+    const localPort = debugPortFromPayload(data);
+    if (localPort === null) return payload;
+    const target = resolveTarget(req);
+    if (!target) return payload;
+
+    const portRange =
+      (deps.launcher as unknown as { bidiPortRange?: { start: number; end: number } }).bidiPortRange
+      ?? { start: 15000, end: 19999 };
+    const reservedPorts = deps.store.bidiPortsExcept(profileId);
+    const endpoint = await ensureForward(profileId, target, localPort, {
+      portRange,
+      reservedPorts,
+    });
+    if (!endpoint) {
+      console.error(
+        `[ruyipage-ext] failed to bind LAN BiDi forwarder on ${target.listenHost} for port ${localPort} (profile=${profileId})`,
+      );
+      return fail(`failed to bind LAN BiDi forwarder on ${target.listenHost} for port ${localPort}`);
+    }
+
+    const nextData: Record<string, any> = {
+      ...data,
+      public_debug_port: String(endpoint.port),
+    };
+    if (isObject(data.ws)) {
+      const nextWs: Record<string, any> = { ...data.ws };
+      if (typeof nextWs.puppeteer === "string") {
+        nextWs.puppeteer = rewriteLoopbackWsUrl(nextWs.puppeteer, endpoint.publicHost, endpoint.port);
+      }
+      if (typeof nextWs.playwright === "string") {
+        nextWs.playwright = rewriteLoopbackWsUrl(nextWs.playwright, endpoint.publicHost, endpoint.port);
+      }
+      nextData.ws = nextWs;
+    }
+    if (typeof nextData.webSocketUrl === "string") {
+      nextData.webSocketUrl = rewriteLoopbackWsUrl(
+        nextData.webSocketUrl,
+        endpoint.publicHost,
+        endpoint.port,
+      );
+    }
+    return { ...payload, data: nextData };
+  }
+
+  async function handleBrowserStart(
+    req: Request,
+    url: URL,
+    next: () => Promise<Response>,
+  ): Promise<Response> {
     const res = await next();
     if (!res.ok) return res;
     let payload: any;
@@ -453,7 +530,33 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       firefox_runtime: "ruyipage",
       fingerprint_config: { ...fallbackMetaFromProfile(profile, dir).emulation },
     };
-    return Response.json(payload, { status: res.status });
+    const forwarded = await applyLanForwarding(req, userId, payload);
+    if (forwarded instanceof Response) return forwarded;
+    return Response.json(forwarded, { status: res.status });
+  }
+
+  async function handleBrowserActive(
+    req: Request,
+    url: URL,
+    next: () => Promise<Response>,
+  ): Promise<Response> {
+    const res = await next();
+    if (!res.ok) return res;
+    let payload: any;
+    try {
+      payload = await res.clone().json();
+    } catch {
+      return res;
+    }
+    if (!payload || payload.code !== 0 || !isObject(payload.data)) return res;
+    const userId = url.searchParams.get("user_id") ?? "";
+    if (!userId) return res;
+    const profile = deps.store.getProfile(userId);
+    const dir = dirOf(userId);
+    if (!profile || !isRuyipageDir(dir)) return res;
+    const forwarded = await applyLanForwarding(req, userId, payload);
+    if (forwarded instanceof Response) return forwarded;
+    return Response.json(forwarded, { status: res.status });
   }
 
   return async function interceptRuyipageRequest(
@@ -471,7 +574,10 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       return handleList(req, next);
     }
     if (req.method === "GET" && url.pathname === "/api/v1/browser/start") {
-      return handleBrowserStart(url, next);
+      return handleBrowserStart(req, url, next);
+    }
+    if (req.method === "GET" && url.pathname === "/api/v1/browser/active") {
+      return handleBrowserActive(req, url, next);
     }
     return next();
   };

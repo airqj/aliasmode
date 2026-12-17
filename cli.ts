@@ -14,16 +14,16 @@
  *   bun cli.ts install-browser     # download, verify, and pin CloakBrowser
  *   bun cli.ts install-browser --engine firefox --archive <owned-build.zip>
  *   bun cli.ts import [file|dir]   # default: import the inbox
- *   bun cli.ts serve   [--port 50400] [--headless]
+ *   bun cli.ts serve   [--port 50400] [--host 0.0.0.0] [--public-host <lan-ip>] [--headless]
  *   bun cli.ts list
  *
- * Common flags: --db <path>  --state-root <dir>  --data-root <dir>  --port <n>
+ * Common flags (space-separated, e.g. --host 0.0.0.0): --db <path>  --state-root <dir>  --data-root <dir>  --port <n>  --host <addr>  --public-host <addr>
  */
 
 import { parseExport, decodeText, splitRecords } from "./parse.ts";
 import { ProfileStore } from "./store.ts";
 import { Launcher, readSnapshotChildBounded } from "./launcher.ts";
-import { wrapLauncherWithRuyipage } from "./ruyipage-ext/index.ts";
+import { setRuyipagePublicHost, wrapLauncherWithRuyipage } from "./ruyipage-ext/index.ts";
 import { linuxChromiumSandboxBlocked } from "./aliasmode-chromium.ts";
 import { AutofillBridge } from "./autofill-bridge.ts";
 import {
@@ -100,6 +100,17 @@ function flag(args: string[], name: string): string | undefined {
 }
 function has(args: string[], name: string): boolean {
   return args.includes(`--${name}`);
+}
+function flagValue(args: string[], name: string): string | undefined {
+  const value = flag(args, name)?.trim();
+  return value && !value.startsWith("--") ? value : undefined;
+}
+export function dashboardHostname(args: string[], allowLan: boolean): string {
+  if (!allowLan) return "127.0.0.1";
+  return flagValue(args, "host") ?? (process.env.ALIASMODE_HOST?.trim() || "127.0.0.1");
+}
+function configureRuyipagePublicHost(args: string[]): void {
+  setRuyipagePublicHost(flagValue(args, "public-host") ?? process.env.ALIASMODE_PUBLIC_HOST);
 }
 
 export const CLOAKPIT_IMPORT_COMMAND = "__import-cloakpit";
@@ -2760,6 +2771,7 @@ async function main() {
       break;
     }
     case "start": {
+      configureRuyipagePublicHost(rest);
       const store = new ProfileStore(dbPath);
       const port = Number(flag(rest, "port") ?? 50400);
 
@@ -2812,6 +2824,7 @@ async function main() {
           launcher,
           store,
           remote: coord,
+          hostname: "127.0.0.1",
           port,
           lifecycleAdmission,
           appConfig,
@@ -2910,6 +2923,7 @@ async function main() {
         const server = serveDashboard({
           launcher,
           store,
+          hostname: "127.0.0.1",
           port,
           lifecycleAdmission,
           appConfig,
@@ -2961,6 +2975,7 @@ async function main() {
         ? serveDesktopAutomationApi({
             launcher,
             store,
+            hostname: flagValue(rest, "host") ?? (process.env.ALIASMODE_HOST?.trim() || "0.0.0.0"),
             lifecycleAdmission: lifecycleAdmission!,
             appConfig,
             scriptBusy: (id) => server.scriptBusy(id),
@@ -2969,6 +2984,7 @@ async function main() {
       const server = serveDashboard({
         launcher,
         store,
+        hostname: dashboardHostname(rest, !desktopHealth),
         port,
         lifecycleAdmission,
         appConfig,
@@ -2995,6 +3011,7 @@ async function main() {
       break;
     }
     case "serve": {
+      configureRuyipagePublicHost(rest);
       const store = new ProfileStore(dbPath);
       const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, join(paths.root, "runtimes"));
       await launcher.reconcileOrphans();
@@ -3006,6 +3023,7 @@ async function main() {
       serveDashboard({
         launcher,
         store,
+        hostname: dashboardHostname(rest, savedMode.mode !== "cloud"),
         port: Number(flag(rest, "port") ?? 50400),
         lifecycleAdmission,
         appConfig,
