@@ -100,6 +100,9 @@ export function wrapLauncherWithRuyipage(
   const origStop = launcher.stop.bind(launcher);
   const origActive = launcher.active.bind(launcher);
   const origCertifiedActive = launcher.certifiedActive.bind(launcher);
+  const origCaptureLocalSession = typeof launcher.captureLocalSession === "function"
+    ? launcher.captureLocalSession.bind(launcher)
+    : null;
   const origCertifySurvivors = launcher.certifySurvivors.bind(launcher);
   const origReconcileOrphans = launcher.reconcileOrphans.bind(launcher);
   const origProfileDeletionBlocked = launcher.profileDeletionBlocked.bind(launcher);
@@ -283,6 +286,13 @@ export function wrapLauncherWithRuyipage(
     } finally {
       if (stopsInFlight.get(id) === stopPromise) stopsInFlight.delete(id);
     }
+  };
+
+  launcher.captureLocalSession = async (id: string): Promise<boolean> => {
+    // RuyiPage exposes a BiDi endpoint, not CDP. Upstream captureLocalSession connects
+    // with Playwright's CDP client and would block the UI close for connectTimeoutMs.
+    if (isRuyipageDir(dirOf(id))) return false;
+    return origCaptureLocalSession ? origCaptureLocalSession(id) : false;
   };
 
   launcher.active = async (id: string): Promise<boolean> => {

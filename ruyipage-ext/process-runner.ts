@@ -498,17 +498,56 @@ export async function waitForRuyipageBidiReady(pid: number, port: number, timeou
   }
 }
 
+function normalizePathForMatch(value: string, caseInsensitive: boolean): string {
+  const normalized = value.replace(/\\/g, "/");
+  return caseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
+export function commandLineMatchesProfile(
+  cmdline: string,
+  userDataDir: string,
+  caseInsensitive = platform() === "win32",
+): boolean {
+  if (!cmdline || !userDataDir) return false;
+  const command = normalizePathForMatch(cmdline, caseInsensitive);
+  const dir = normalizePathForMatch(userDataDir, caseInsensitive).replace(/\/+$/, "");
+  return !!dir && command.includes(dir);
+}
+
+export type RuyipageProcessProbe = "alive" | "dead" | "unknown";
+
+interface RuyipageProbeDeps {
+  pidExists?: (pid: number) => boolean;
+  readCommandLine?: (pid: number) => Promise<string>;
+  canConnect?: (port: number) => Promise<boolean>;
+}
+
+export async function probeRuyipageProcess(
+  pid: number,
+  userDataDir: string,
+  port: number,
+  deps: RuyipageProbeDeps = {},
+): Promise<RuyipageProcessProbe> {
+  if (!(deps.pidExists ?? pidExists)(pid)) return "dead";
+  const cmdline = await (deps.readCommandLine ?? readProcessCommandLine)(pid);
+  if (cmdline) {
+    return commandLineMatchesProfile(cmdline, userDataDir) ? "alive" : "dead";
+  }
+  // PowerShell/ps can fail or be unavailable. If the BiDi endpoint answers, the
+  // process is definitely ours; otherwise report "unknown" rather than treating
+  // a probe failure as a dead browser (which would erase the launch handle).
+  const connected = await (deps.canConnect ?? ((p) => canConnectTcp(p, "127.0.0.1", 500)))(port);
+  return connected ? "alive" : "unknown";
+}
+
 export async function isRuyipageProcessAlive(pid: number, userDataDir: string, port: number): Promise<boolean> {
-  if (!pidExists(pid)) return false;
-  const cmdline = await readProcessCommandLine(pid);
-  if (!cmdline || !cmdline.includes(userDataDir)) return false;
-  return canConnectTcp(port, "127.0.0.1", 500);
+  return (await probeRuyipageProcess(pid, userDataDir, port)) !== "dead";
 }
 
 export async function stopRuyipageProcess(pid: number, userDataDir: string, timeoutMs = 5000): Promise<boolean> {
   if (!pidExists(pid)) return true;
   const cmdline = await readProcessCommandLine(pid);
-  if (cmdline && !cmdline.includes(userDataDir)) return false;
+  if (cmdline && !commandLineMatchesProfile(cmdline, userDataDir)) return false;
   try {
     process.kill(pid, "SIGTERM");
   } catch {

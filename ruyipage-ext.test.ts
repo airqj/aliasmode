@@ -8,6 +8,7 @@ import { proxyIdentityKey } from "./proxy.ts";
 import type { Launcher } from "./launcher.ts";
 import type { LaunchStartResult } from "./launcher.ts";
 import type { Profile } from "./types.ts";
+import { commandLineMatchesProfile, probeRuyipageProcess } from "./ruyipage-ext/process-runner.ts";
 import {
   FPFILE,
   META,
@@ -169,6 +170,7 @@ function fakeLauncher(origCalls: string[] = []): Launcher {
     async stop() { origCalls.push("stop"); return true; },
     async active() { origCalls.push("active"); return false; },
     async certifiedActive() { origCalls.push("certifiedActive"); return false; },
+    async captureLocalSession(id: string) { origCalls.push(`capture:${id}`); return true; },
     async certifySurvivors() { origCalls.push("certifySurvivors"); return { certified: 0, stopped: 0 }; },
     async reconcileOrphans() { origCalls.push("reconcileOrphans"); return { cleared: 0 }; },
     profileDeletionBlocked() { origCalls.push("profileDeletionBlocked"); return false; },
@@ -221,6 +223,45 @@ test("start launches ruyipage, records no firefoxOwner and keeps the BiDi port s
   expect(spawns).toBe(2);
   expect(second.port).toBe(first.port);
   expect(store.getBidiPort("ruyi-one")).toBe(first.port);
+});
+
+test("captureLocalSession is skipped for RuyiPage profiles and passes through otherwise", async () => {
+  seedProfile("ruyi-capture");
+  ruyiDir("ruyi-capture");
+  seedProfile("chromium-capture");
+  const calls: string[] = [];
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(calls), hooks().hooks);
+  expect(await launcher.captureLocalSession("ruyi-capture")).toBe(false);
+  expect(calls).toEqual([]);
+  expect(await launcher.captureLocalSession("chromium-capture")).toBe(true);
+  expect(calls).toEqual(["capture:chromium-capture"]);
+});
+
+test("process probe keeps RuyiPage launches when the command line cannot be read", async () => {
+  const dir = "C:\\Users\\Test\\profiles\\ruyi";
+  expect(commandLineMatchesProfile('firefox.exe -profile "c:/users/test/profiles/ruyi"', dir, true)).toBe(true);
+  expect(commandLineMatchesProfile("firefox.exe -profile /tmp/other", dir, true)).toBe(false);
+  const pidExists = () => true;
+  expect(await probeRuyipageProcess(42, dir, 15000, {
+    pidExists,
+    readCommandLine: async () => "",
+    canConnect: async () => false,
+  })).toBe("unknown");
+  expect(await probeRuyipageProcess(42, dir, 15000, {
+    pidExists,
+    readCommandLine: async () => "",
+    canConnect: async () => true,
+  })).toBe("alive");
+  expect(await probeRuyipageProcess(42, dir, 15000, {
+    pidExists: () => false,
+    readCommandLine: async () => dir,
+    canConnect: async () => true,
+  })).toBe("dead");
+  expect(await probeRuyipageProcess(42, dir, 15000, {
+    pidExists,
+    readCommandLine: async () => "firefox.exe -profile C:\\Other",
+    canConnect: async () => true,
+  })).toBe("dead");
 });
 
 test("concurrent starts coalesce; different launch args conflict", async () => {
