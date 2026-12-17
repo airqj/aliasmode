@@ -20,6 +20,7 @@ import {
   type RemoteProfile,
   type RemoteRoster,
 } from "./hub-client.ts";
+import { isRuyipageDir } from "./ruyipage-ext/meta-store.ts";
 import {
   isTelegramPlatform,
   splitLaunchUrls,
@@ -69,8 +70,13 @@ type HubLike = Pick<
   "owner" | "getRoster" | "getProfile" | "saveProfile" | "claim" | "renew" | "release" | "getSession" | "putSession" | "importFiles" | "move" | "createProfile" | "renameProfile" | "deleteProfiles"
 > & Partial<Pick<HubClient, "getRosterSnapshot" | "publishAutomationHealthSnapshot">>;
 type LauncherLike = Pick<Launcher, "start" | "active" | "navigate">
-  & { stop(profileId: string): Promise<boolean> }
+  & { stop(profileId: string): Promise<boolean>; userDataDir?(profileId: string): string }
   & Partial<Pick<Launcher, "diagnoseCdp" | "verifyRunningIdentity" | "reconcileOrphan">>;
+
+function isRuyipageProfile(launcher: LauncherLike, profileId: string): boolean {
+  const dir = launcher.userDataDir?.(profileId);
+  return !!dir && isRuyipageDir(dir);
+}
 
 export interface RemoteDeps {
   hub: HubLike;
@@ -306,6 +312,9 @@ export class RemoteCoordinator {
     capturedBundle?: string,
     stillCurrent: () => boolean = () => true,
   ): Promise<PushSessionOutcome> {
+    // RuyiPage exposes BiDi, not CDP. Skip live capture so heartbeat/checkpoint/Close
+    // do not wait on a CDP read; Close treats "declined" as a deliberate no-write and stops.
+    if (isRuyipageProfile(this.d.launcher, profileId)) return Promise.resolve("declined");
     // The 3-second checkpoint, 2-minute heartbeat, and Close can meet at the same time. Serialize them
     // per profile so two PUTs never race with the same optimistic-concurrency base.
     const previous = this.pushesInFlight.get(profileId) ?? Promise.resolve();

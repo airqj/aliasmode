@@ -1545,6 +1545,30 @@ test.each([
   state.store.close();
 });
 
+test("Cloud close skips CDP capture for a RuyiPage profile and stops with the last saved copy", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "aliasmode-cloud-ruyi-"));
+  writeFileSync(join(dir, "fpfile.txt"), "navigator.userAgent:Mozilla/5.0 Firefox/161.0\n");
+  try {
+    const state = setup({ heartbeatMs: 0, storageCheckpoints: false });
+    let reads = 0;
+    (state.coordinator as any).options.launcher.userDataDir = () => dir;
+    (state.coordinator as any).options.readSession = async () => {
+      reads++;
+      return JSON.stringify({ cookies: [], origins: [] });
+    };
+    const opened = await state.coordinator.open("profile1", ["--window-size=1200,800"]);
+    expect(opened).toMatchObject({ ok: true });
+    expect(await state.coordinator.close("profile1")).toEqual({ closed: true, sync: "complete", captureFailed: true });
+    expect(reads).toBe(0);
+    expect(state.store.getLaunch("profile1")).toBeNull();
+    await state.coordinator.releaseAll(true);
+    state.queue.close();
+    state.store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test.each([
   ["cookies", undefined, "cookies"],
   ["worker_timeout", undefined, "worker_timeout"],

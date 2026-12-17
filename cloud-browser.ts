@@ -1,4 +1,5 @@
 import { mkdirSync, watch } from "node:fs";
+import { isRuyipageDir } from "./ruyipage-ext/meta-store.ts";
 import { basename } from "node:path";
 import { CloudApiError, type CloudClient } from "./cloud-client.ts";
 import type {
@@ -1579,6 +1580,14 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     }
   }
 
+  private isRuyipageProfile(profileId: string): boolean {
+    const launcher = this.options.launcher as unknown as {
+      userDataDir?: (profileId: string) => string;
+    };
+    const dir = launcher.userDataDir?.(profileId);
+    return !!dir && isRuyipageDir(dir);
+  }
+
   /**
    * `openTabsOnly` reads only origins with an open tab, so no temporary page opens, and keeps the
    * saved storage of every other origin from the current checkpoint. An origin that the worker
@@ -1593,6 +1602,10 @@ export class CloudBrowserCoordinator implements CloudBrowserLifecycle {
     retry = false,
     background = false,
   ): Promise<string> {
+    if (this.isRuyipageProfile(open.profileId)) {
+      this.log(`${open.profileId}: RuyiPage session capture is unavailable over CDP; keeping the last saved copy`);
+      throw new Error("ruyipage_session_capture_unsupported");
+    }
     const state = this.checkpointState(open, queue);
     const checkpoint = this.pendingCapturesForOpen(open, queue)
       .find((capture) => !capture.readyToSubmit && capture.status !== "conflict")?.payload.session;

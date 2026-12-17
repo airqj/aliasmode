@@ -1,4 +1,7 @@
 import { test, expect } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ProfileStore } from "./store.ts";
 import type { LaunchStartOptions } from "./launcher.ts";
 import { parseExport } from "./parse.ts";
@@ -549,6 +552,27 @@ test("close reads the session back, pushes it, stops, and releases", async () =>
   expect(h.hub.calls).toEqual(hubCalls);
   expect(h.events.filter((event) => event === "stop")).toHaveLength(2);
   expect(h.store.getLaunch("k1d0cd11")).toBeNull();
+});
+
+test("close skips CDP session capture for a RuyiPage profile and still stops locally", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "aliasmode-remote-ruyi-"));
+  writeFileSync(join(dir, "fpfile.txt"), "navigator.userAgent:Mozilla/5.0 Firefox/161.0\n");
+  try {
+    let reads = 0;
+    const h = harness(fakeHub(), async () => {
+      reads++;
+      throw new Error("CDP must not be read for a RuyiPage profile");
+    });
+    (h.coord as any).d.launcher.userDataDir = () => dir;
+    expect((await h.coord.open("k1d0cd11")).ok).toBe(true);
+    expect(await h.coord.close("k1d0cd11")).toBe(true);
+    expect(reads).toBe(0);
+    expect(h.store.getLaunch("k1d0cd11")).toBeNull();
+    expect(h.hub.locks.has("k1d0cd11")).toBe(false);
+    expect(h.hub.calls.filter((call) => call === "putSession:k1d0cd11")).toHaveLength(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("fast session checkpoint saves ordered duplicate tab changes without version churn", async () => {
