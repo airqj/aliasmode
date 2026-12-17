@@ -88,6 +88,7 @@ test("mergeUserJs keeps user prefs, replaces proxy block and adds file upload pr
     'user_pref("network.proxy.type", 1);',
     'user_pref("network.proxy.http", "10.0.0.1");',
     'user_pref("network.proxy.http_port", 8080);',
+    'user_pref("permissions.default.geo", 0);',
   ].join("\n");
   const out = mergeUserJs(existing, { type: "http", host: "127.0.0.1", port: "41234", user: "", pass: "" });
   expect(out).toContain('user_pref("browser.startup.homepage", "about:blank");');
@@ -96,6 +97,8 @@ test("mergeUserJs keeps user prefs, replaces proxy block and adds file upload pr
   expect(out).toContain('user_pref("network.proxy.ssl", "127.0.0.1");');
   expect(out).toContain('user_pref("media.peerconnection.ice.proxy_only", true);');
   expect(out).toContain('user_pref("dom.file.createInChild", true);');
+  expect(out).toContain('user_pref("permissions.default.geo", 2);');
+  expect(out).not.toContain('user_pref("permissions.default.geo", 0);');
   expect(out).not.toContain("10.0.0.1");
   expect(out.match(/network\.proxy\.type/g)?.length).toBe(1);
 
@@ -103,6 +106,7 @@ test("mergeUserJs keeps user prefs, replaces proxy block and adds file upload pr
   expect(direct).toContain('user_pref("network.proxy.type", 0);');
   expect(direct).not.toContain("media.peerconnection.ice.proxy_only");
   expect(direct).toContain('user_pref("dom.file.createInChild", true);');
+  expect(direct).toContain('user_pref("permissions.default.geo", 2);');
 
   const socks = mergeUserJs("", { type: "socks5", host: "127.0.0.1", port: "5000", user: "", pass: "" });
   expect(socks).toContain('user_pref("network.proxy.socks", "127.0.0.1");');
@@ -361,6 +365,7 @@ test("create: custom user_id + deterministicSeed + sidecars", async () => {
   expect(meta.emulation.timezone).toBe("Asia/Tokyo");
   expect(meta.emulation["geolocation.enabled"]).toBe(false);
   expect(readFileSync(join(dirs, "user.js"), "utf8")).toContain('user_pref("dom.file.createInChild", true);');
+  expect(readFileSync(join(dirs, "user.js"), "utf8")).toContain('user_pref("permissions.default.geo", 2);');
   expect(existsSync(join(dirs, META))).toBe(true);
 });
 

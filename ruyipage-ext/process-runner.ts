@@ -311,6 +311,7 @@ const MANAGED_PREFS = [
   "media.peerconnection.ice.default_address_only",
   "media.peerconnection.ice.no_host",
   "dom.file.createInChild",
+  "permissions.default.geo",
 ];
 
 function escapeRegExp(value: string): string {
@@ -355,6 +356,8 @@ export function mergeUserJs(existing: string, effectiveProxy: ProxySpec | null):
     pref("media.peerconnection.ice.no_host", "true");
   }
   pref("dom.file.createInChild", "true");
+  // XHS 发布页上传图片后会请求定位；直接拒绝，避免弹出 Firefox 权限门牌。
+  pref("permissions.default.geo", "2");
   return `${[...kept, ...(kept.length ? [""] : []), ...added].join("\n")}\n`;
 }
 
