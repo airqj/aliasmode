@@ -13,8 +13,9 @@ import { allocatePort } from "../ports.ts";
 import type { ProxyRelay } from "../proxy-relay.ts";
 import { startProxyRelay } from "../proxy-relay.ts";
 import { proxyIdentityKey } from "../proxy.ts";
-import type { LaunchInfo, ProxySpec } from "../types.ts";
+import type { LaunchInfo, Profile, ProxySpec } from "../types.ts";
 import type { ProfileStore } from "../store.ts";
+import { syncRuyipageFirefoxAddons, type SyncFirefoxAddonsResult } from "./firefox-addons.ts";
 import {
   FPFILE,
   disableStaleGeolocation,
@@ -42,6 +43,12 @@ export interface RuyipageRunnerHooks {
   isProcessAlive: (pid: number, userDataDir: string, port: number) => Promise<boolean>;
   stopProcess: (pid: number, userDataDir: string) => Promise<boolean>;
   syncUserJs: (userDataDir: string, proxy: ProxySpec | null) => void;
+  syncFirefoxAddons: (
+    store: ProfileStore,
+    profile: Profile,
+    userDataDir: string,
+    log?: (msg: string) => void,
+  ) => SyncFirefoxAddonsResult | void;
 }
 
 const DEFAULT_HOOKS: RuyipageRunnerHooks = {
@@ -51,6 +58,7 @@ const DEFAULT_HOOKS: RuyipageRunnerHooks = {
   isProcessAlive: isRuyipageProcessAlive,
   stopProcess: stopRuyipageProcess,
   syncUserJs: syncRuyipageUserJs,
+  syncFirefoxAddons: syncRuyipageFirefoxAddons,
 };
 
 type StartEntry = { argsKey: string; promise: Promise<LaunchStartResult> };
@@ -82,6 +90,8 @@ export function wrapLauncherWithRuyipage(
 ): Launcher {
   const runner: RuyipageRunnerHooks = { ...DEFAULT_HOOKS, ...hooks };
   const store = (launcher as unknown as { store: ProfileStore }).store;
+  const rawLog = (launcher as unknown as { log?: (msg: string) => void }).log;
+  const log = typeof rawLog === "function" ? rawLog.bind(launcher) : (m: string) => console.log(`[aliasmode] ${m}`);
   const dirOf = (id: string) => launcher.userDataDir(id);
   const bidiPortRange =
     (launcher as unknown as { bidiPortRange?: { start: number; end: number } }).bidiPortRange
@@ -180,6 +190,7 @@ export function wrapLauncherWithRuyipage(
         });
         relays.set(id, relay);
       }
+      runner.syncFirefoxAddons(store, profile, dir, log);
       runner.syncUserJs(dir, effectiveRuyipageProxy(profile.proxy, relay));
 
       const binary = runner.resolveBinary();

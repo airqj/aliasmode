@@ -187,6 +187,7 @@ function hooks(overrides: Partial<RuyipageRunnerHooks> = {}) {
     isProcessAlive: async () => true,
     stopProcess: async (pid) => { state.killed.push(pid); return true; },
     syncUserJs: () => {},
+    syncFirefoxAddons: () => ({ assigned: 0, missing: [] }),
     ...overrides,
   };
   return { state, hooks: base };
@@ -682,4 +683,106 @@ test("create response returns id, user_id and name", async () => {
     user_id: id,
     name: "my-ruyi-profile",
   });
+});
+
+test("mergeUserJs enforces extensions.autoDisableScopes=0 across overrides, syntax variants, deletion, and idempotency", () => {
+  const withVariants = [
+    'user_pref("browser.startup.homepage", "about:home");',
+    "  user_pref( 'extensions.autoDisableScopes' ,  15 );",
+    'user_pref ("extensions.autoDisableScopes", 3);',
+    'user_pref("extensions.autoDisableScopes", 7);',
+    'user_pref("dom.file.createInChild", false);',
+    'user_pref("permissions.default.geo", 1);',
+  ].join("\n");
+  const proxy = { type: "http" as const, host: "127.0.0.1", port: "41234", user: "", pass: "" };
+
+  const merged = mergeUserJs(withVariants, proxy);
+  expect(merged).toContain('user_pref("browser.startup.homepage", "about:home");');
+  expect(merged).toContain('user_pref("extensions.autoDisableScopes", 0);');
+  expect(merged).not.toMatch(/extensions\.autoDisableScopes["']\s*,\s*(?:15|7|3)/);
+  expect(merged.match(/extensions\.autoDisableScopes/g)?.length).toBe(1);
+  expect(merged).toContain('user_pref("dom.file.createInChild", true);');
+  expect(merged).toContain('user_pref("permissions.default.geo", 2);');
+  expect(merged).toContain('user_pref("network.proxy.http", "127.0.0.1");');
+
+  // Strict idempotency on repeated calls.
+  expect(mergeUserJs(merged, proxy)).toBe(merged);
+
+  // Removing the line and re-merging restores extensions.autoDisableScopes=0.
+  const deleted = merged
+    .split("\n")
+    .filter((line) => !line.includes("extensions.autoDisableScopes"))
+    .join("\n");
+  const restored = mergeUserJs(deleted, null);
+  expect(restored).toContain('user_pref("extensions.autoDisableScopes", 0);');
+  expect(restored).toContain('user_pref("network.proxy.type", 0);');
+  expect(restored).toContain('user_pref("dom.file.createInChild", true);');
+  expect(restored).toContain('user_pref("permissions.default.geo", 2);');
+});
+
+test("startRuyipage invokes syncFirefoxAddons before spawnFirefox", async () => {
+  seedProfile("ruyi-addons", { extensions: ["ublock@raymondhill.net"] });
+  const dir = ruyiDir("ruyi-addons");
+  const callOrder: string[] = [];
+  let syncedProfileId = "";
+  let syncedDir = "";
+
+  const { hooks: h } = hooks({
+    syncFirefoxAddons: (_s, profile, userDataDir) => {
+      callOrder.push("syncFirefoxAddons");
+      syncedProfileId = profile.id;
+      syncedDir = userDataDir;
+      return { assigned: 0, missing: [] };
+    },
+    syncUserJs: () => {
+      callOrder.push("syncUserJs");
+    },
+    spawnFirefox: () => {
+      callOrder.push("spawnFirefox");
+      return { pid: 9001 };
+    },
+  });
+
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
+  await launcher.start("ruyi-addons");
+
+  expect(syncedProfileId).toBe("ruyi-addons");
+  expect(syncedDir).toBe(dir);
+  expect(callOrder.indexOf("syncFirefoxAddons")).toBeGreaterThanOrEqual(0);
+  expect(callOrder.indexOf("spawnFirefox")).toBeGreaterThan(callOrder.indexOf("syncFirefoxAddons"));
+  expect(callOrder).toEqual(["syncFirefoxAddons", "syncUserJs", "spawnFirefox"]);
+});
+
+test("startRuyipage with default addon & user.js hooks writes xpi, tracking file, user.js, and logs missing add-ons", async () => {
+  const installedId = "installed@example.com";
+  const missingId = "missing@example.com";
+  const xpiSourceDir = join(root, "ext-store", installedId);
+  mkdirSync(xpiSourceDir, { recursive: true });
+  const xpiSource = join(xpiSourceDir, `${installedId}.xpi`);
+  writeFileSync(xpiSource, "fake-signed-xpi-bytes", "utf8");
+  store.addExtension({ id: installedId, name: "Installed Addon", loadDir: xpiSource });
+
+  seedProfile("ruyi-real-addons", { extensions: [installedId, missingId] });
+  const dir = ruyiDir("ruyi-real-addons");
+  const launcherLogs: string[] = [];
+  const baseLauncher = fakeLauncher();
+  (baseLauncher as unknown as { log: (msg: string) => void }).log = (msg) => launcherLogs.push(msg);
+
+  // Do NOT override syncFirefoxAddons or syncUserJs: exercise DEFAULT_HOOKS end-to-end.
+  const launcher = wrapLauncherWithRuyipage(baseLauncher, {
+    resolveBinary: () => ({ path: "/fake/firefox", major: 161 }),
+    spawnFirefox: () => ({ pid: 9002 }),
+    waitReady: async () => {},
+    isProcessAlive: async () => true,
+    stopProcess: async () => true,
+  });
+
+  await launcher.start("ruyi-real-addons");
+
+  expect(readFileSync(join(dir, "extensions", `${installedId}.xpi`), "utf8")).toBe("fake-signed-xpi-bytes");
+  expect(JSON.parse(readFileSync(join(dir, "aliasmode-addons.json"), "utf8"))).toEqual([installedId]);
+  expect(readFileSync(join(dir, "user.js"), "utf8")).toContain('user_pref("extensions.autoDisableScopes", 0);');
+  expect(launcherLogs).toEqual([
+    `profile ruyi-real-addons: assigned add-on ${missingId} not installed on this device; skipped`,
+  ]);
 });

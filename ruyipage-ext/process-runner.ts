@@ -312,6 +312,7 @@ const MANAGED_PREFS = [
   "media.peerconnection.ice.no_host",
   "dom.file.createInChild",
   "permissions.default.geo",
+  "extensions.autoDisableScopes",
 ];
 
 function escapeRegExp(value: string): string {
@@ -325,7 +326,7 @@ export function mergeUserJs(existing: string, effectiveProxy: ProxySpec | null):
   for (const line of String(existing ?? "").split(/\r?\n/)) {
     let isManaged = false;
     for (const key of managed) {
-      if (new RegExp(`^\\s*user_pref\\(\\s*["']${escapeRegExp(key)}["']\\s*,`).test(line)) {
+      if (new RegExp(`^\\s*user_pref\\s*\\(\\s*["']${escapeRegExp(key)}["']\\s*,`).test(line)) {
         isManaged = true;
         break;
       }
@@ -358,6 +359,8 @@ export function mergeUserJs(existing: string, effectiveProxy: ProxySpec | null):
   pref("dom.file.createInChild", "true");
   // XHS 发布页上传图片后会请求定位；直接拒绝，避免弹出 Firefox 权限门牌。
   pref("permissions.default.geo", "2");
+  // 允许 Firefox 自动启用通过 <profile>/extensions/<id>.xpi 同步的已签名扩展。
+  pref("extensions.autoDisableScopes", "0");
   return `${[...kept, ...(kept.length ? [""] : []), ...added].join("\n")}\n`;
 }
 

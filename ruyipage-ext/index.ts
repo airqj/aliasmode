@@ -31,6 +31,10 @@ export {
   type RuyipageBinary,
 } from "./process-runner.ts";
 export {
+  syncRuyipageFirefoxAddons,
+  type SyncFirefoxAddonsResult,
+} from "./firefox-addons.ts";
+export {
   wrapLauncherWithRuyipage,
   needsRuyiRelay,
   effectiveRuyipageProxy,
