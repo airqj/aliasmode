@@ -313,6 +313,8 @@ const MANAGED_PREFS = [
   "dom.file.createInChild",
   "permissions.default.geo",
   "extensions.autoDisableScopes",
+  "extensions.enabledScopes",
+  "extensions.startupScanScopes",
 ];
 
 function escapeRegExp(value: string): string {
@@ -359,8 +361,10 @@ export function mergeUserJs(existing: string, effectiveProxy: ProxySpec | null):
   pref("dom.file.createInChild", "true");
   // XHS 发布页上传图片后会请求定位；直接拒绝，避免弹出 Firefox 权限门牌。
   pref("permissions.default.geo", "2");
-  // 允许 Firefox 自动启用通过 <profile>/extensions/<id>.xpi 同步的已签名扩展。
+  // 允许 Firefox 自动启用通过 <profile>/extensions/<id>.xpi 同步的已签名扩展（含存量迁移 profile 首次启动）。
   pref("extensions.autoDisableScopes", "0");
+  pref("extensions.enabledScopes", "15");
+  pref("extensions.startupScanScopes", "15");
   return `${[...kept, ...(kept.length ? [""] : []), ...added].join("\n")}\n`;
 }
 

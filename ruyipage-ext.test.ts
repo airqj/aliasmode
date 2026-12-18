@@ -692,6 +692,8 @@ test("mergeUserJs enforces extensions.autoDisableScopes=0 across overrides, synt
     "  user_pref( 'extensions.autoDisableScopes' ,  15 );",
     'user_pref ("extensions.autoDisableScopes", 3);',
     'user_pref("extensions.autoDisableScopes", 7);',
+    'user_pref("extensions.enabledScopes", 1);',
+    'user_pref("extensions.startupScanScopes", 0);',
     'user_pref("dom.file.createInChild", false);',
     'user_pref("permissions.default.geo", 1);',
   ].join("\n");
@@ -702,6 +704,10 @@ test("mergeUserJs enforces extensions.autoDisableScopes=0 across overrides, synt
   expect(merged).toContain('user_pref("extensions.autoDisableScopes", 0);');
   expect(merged).not.toMatch(/extensions\.autoDisableScopes["']\s*,\s*(?:15|7|3)/);
   expect(merged.match(/extensions\.autoDisableScopes/g)?.length).toBe(1);
+  expect(merged).toContain('user_pref("extensions.enabledScopes", 15);');
+  expect(merged).toContain('user_pref("extensions.startupScanScopes", 15);');
+  expect(merged.match(/extensions\.enabledScopes/g)?.length).toBe(1);
+  expect(merged.match(/extensions\.startupScanScopes/g)?.length).toBe(1);
   expect(merged).toContain('user_pref("dom.file.createInChild", true);');
   expect(merged).toContain('user_pref("permissions.default.geo", 2);');
   expect(merged).toContain('user_pref("network.proxy.http", "127.0.0.1");');
@@ -712,10 +718,12 @@ test("mergeUserJs enforces extensions.autoDisableScopes=0 across overrides, synt
   // Removing the line and re-merging restores extensions.autoDisableScopes=0.
   const deleted = merged
     .split("\n")
-    .filter((line) => !line.includes("extensions.autoDisableScopes"))
+    .filter((line) => !/extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes)/.test(line))
     .join("\n");
   const restored = mergeUserJs(deleted, null);
   expect(restored).toContain('user_pref("extensions.autoDisableScopes", 0);');
+  expect(restored).toContain('user_pref("extensions.enabledScopes", 15);');
+  expect(restored).toContain('user_pref("extensions.startupScanScopes", 15);');
   expect(restored).toContain('user_pref("network.proxy.type", 0);');
   expect(restored).toContain('user_pref("dom.file.createInChild", true);');
   expect(restored).toContain('user_pref("permissions.default.geo", 2);');
