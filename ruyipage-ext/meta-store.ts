@@ -40,9 +40,11 @@ export function isRuyipageDir(userDataDir: string): boolean {
   return existsSync(join(userDataDir, FPFILE));
 }
 
+let atomicTmpSeq = 0;
+
 /** Write a file through a sibling temporary name so readers never see a partial file. */
 export function writeFileAtomic(path: string, content: string): void {
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++atomicTmpSeq}.tmp`;
   writeFileSync(tmp, content, "utf8");
   try {
     renameSync(tmp, path);
