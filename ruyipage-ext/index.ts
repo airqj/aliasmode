@@ -64,3 +64,20 @@ export {
   type RuyipageForwardEndpoint,
   type EnsureForwardOptions,
 } from "./port-forwarder.ts";
+export {
+  probeRuyipageBidiStatus,
+  startBidiFirefoxOwner,
+  stopFirefoxOwner,
+  type BidiSessionStatus,
+  type StartBidiFirefoxOwnerInput,
+  type BidiFirefoxOwnerHandle,
+} from "./bidi-owner-runtime.ts";
+export {
+  RuyipageBidiOccupiedError,
+  RuyipageOwnerLeaseManager,
+  getOrCreateOwnerLeaseManager,
+  ruyipageOwnerAcquirer,
+  type FirefoxOwnerLease,
+  type AcquireLeaseOptions,
+  type RuyipageOwnerLeaseDeps,
+} from "./owner-lease.ts";

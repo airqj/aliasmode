@@ -98,6 +98,8 @@ function workspace(): string {
   mkdirSync(join(cwd, "src-tauri"), { recursive: true });
   writeFileSync(join(cwd, "playwright-worker.mjs"), "worker");
   writeFileSync(join(cwd, "firefox-worker.mjs"), "firefox worker");
+  mkdirSync(join(cwd, "ruyipage-ext"), { recursive: true });
+  writeFileSync(join(cwd, "ruyipage-ext", "bidi-owner-worker.mjs"), "ruyipage bidi worker");
   mkdirSync(join(cwd, "agent"), { recursive: true });
   for (const file of [
     "mcp-host.mjs",
@@ -175,6 +177,7 @@ test("Windows bundle preparation packages owned Firefox with verified hashes and
     expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "worker.mjs"), "utf8")).toBe("worker");
     expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "playwright-worker.mjs"), "utf8")).toBe("worker");
     expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "firefox-worker.mjs"), "utf8")).toBe("firefox worker");
+    expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "ruyipage-bidi-worker.mjs"), "utf8")).toBe("ruyipage bidi worker");
     expect(JSON.parse(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "node_modules", "playwright-core", "package.json"), "utf8")).version).toBe("1.58.2");
     expect(JSON.parse(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "node_modules", "ws", "package.json"), "utf8")).version).toBe("8.21.0");
     expect(JSON.parse(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "node_modules", "@modelcontextprotocol", "sdk", "package.json"), "utf8")).version).toBe("1.30.0");

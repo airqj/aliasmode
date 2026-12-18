@@ -20,6 +20,8 @@ import { completeProfileFingerprint, syncFirefoxTimezone } from "../firefox-conf
 import { deterministicSeed, editedProfileHardware } from "../fingerprint.ts";
 import { creationFingerprintEdits } from "../fingerprint-presets.ts";
 import type { Profile, ProxySpec } from "../types.ts";
+import { callFirefoxOwner } from "../firefox-runtime.ts";
+import { getOrCreateOwnerLeaseManager, type RuyipageOwnerLeaseManager } from "./owner-lease.ts";
 import {
   FPFILE,
   disableStaleGeolocation,
@@ -64,6 +66,8 @@ export interface RuyipageInterceptorDeps {
     targetPort: number,
     opts?: EnsureForwardOptions,
   ) => Promise<RuyipageForwardEndpoint | null>;
+  ownerLeases?: RuyipageOwnerLeaseManager;
+  callOwner?: typeof callFirefoxOwner;
 }
 
 function isObject(value: unknown): value is Record<string, any> {
@@ -491,9 +495,8 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       if (typeof nextWs.puppeteer === "string") {
         nextWs.puppeteer = rewriteLoopbackWsUrl(nextWs.puppeteer, endpoint.publicHost, endpoint.port);
       }
-      if (typeof nextWs.playwright === "string") {
-        nextWs.playwright = rewriteLoopbackWsUrl(nextWs.playwright, endpoint.publicHost, endpoint.port);
-      }
+      // ws.playwright points at the local PlaywrightServer random port, never the BiDi forwarder.
+      delete nextWs.playwright;
       nextData.ws = nextWs;
     }
     if (typeof nextData.webSocketUrl === "string") {
@@ -559,6 +562,47 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
     return Response.json(forwarded, { status: res.status });
   }
 
+  async function handleBrowserCookies(url: URL, next: () => Promise<Response>): Promise<Response> {
+    const userId = url.searchParams.get("user_id") ?? "";
+    if (!userId) return next();
+    const dir = dirOf(userId);
+    if (!isRuyipageDir(dir)) return next();
+
+    if (!(await deps.launcher.certifiedActive(userId))) {
+      return fail(`profile not safely running: ${userId}`);
+    }
+    const launch = deps.store.getLaunch(userId);
+    if (!launch) return fail(`profile not running: ${userId}`);
+
+    const urlsParam = url.searchParams.get("urls");
+    const urls = urlsParam
+      ? urlsParam.split(",").map((u) => u.trim()).filter(Boolean)
+      : ["https://x.com", "https://twitter.com"];
+
+    const ownerLeases = deps.ownerLeases ?? getOrCreateOwnerLeaseManager(deps.launcher, deps.store);
+    const callOwner = deps.callOwner ?? callFirefoxOwner;
+    let lease: Awaited<ReturnType<RuyipageOwnerLeaseManager["acquire"]>> = null;
+    try {
+      lease = await ownerLeases.acquire(userId);
+      if (!lease) return fail(`Firefox owner is unavailable: ${userId}`);
+      const cookies = await callOwner(lease.owner, "cookie-harvest", { urls });
+      return ok({ cookies });
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    } finally {
+      await lease?.release().catch(() => {});
+    }
+  }
+
+  async function handleBrowserStop(url: URL, next: () => Promise<Response>): Promise<Response> {
+    const userId = url.searchParams.get("user_id") ?? "";
+    if (userId && isRuyipageDir(dirOf(userId))) {
+      const ownerLeases = deps.ownerLeases ?? getOrCreateOwnerLeaseManager(deps.launcher, deps.store);
+      await ownerLeases.forceReleaseAll(userId).catch(() => {});
+    }
+    return next();
+  }
+
   return async function interceptRuyipageRequest(
     req: Request,
     next: () => Promise<Response>,
@@ -578,6 +622,12 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
     }
     if (req.method === "GET" && url.pathname === "/api/v1/browser/active") {
       return handleBrowserActive(req, url, next);
+    }
+    if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/v1/browser/cookies") {
+      return handleBrowserCookies(url, next);
+    }
+    if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/v1/browser/stop") {
+      return handleBrowserStop(url, next);
     }
     return next();
   };

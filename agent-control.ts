@@ -54,6 +54,7 @@ export interface AgentControlDeps {
   store: ProfileStore;
   admission: LifecycleAdmissionController;
   firefoxCall?: (owner: FirefoxOwner, operation: string, payload: Record<string, unknown>) => Promise<unknown>;
+  acquireFirefoxOwner?: (profileId: string) => Promise<{ owner: FirefoxOwner; active: () => boolean; touch?: () => void; release: () => Promise<void> } | null>;
   remote?: RemoteCoordinator | null;
   cloudBrowser?: CloudBrowserLifecycle;
   cloudConnection?: CloudConnectionRuntime;
@@ -186,6 +187,7 @@ export function validAgentAuthorization(header: string | null, nonce: string): b
 
 export class AgentControlSession {
   private readonly openedByConnection = new Set<string>();
+  private readonly leasedOwners = new Map<string, { owner: FirefoxOwner; active: () => boolean; touch?: () => void; release: () => Promise<void> }>();
   private readonly openedEndpoints = new Map<string, string>();
   private readonly attachedExisting = new Set<string>();
   private closed = false;
@@ -222,6 +224,10 @@ export class AgentControlSession {
     if (this.cleanup) return this.cleanup;
     this.closed = true;
     this.cleanup = this.queue.then(async () => {
+      for (const [profileId, lease] of [...this.leasedOwners]) {
+        this.leasedOwners.delete(profileId);
+        await lease.release().catch(() => {});
+      }
       for (const profileId of [...this.openedByConnection]) {
         await this.closeProfile(profileId).catch((error) => {
           this.deps.log?.(`agent cleanup for ${profileId} remains unconfirmed (${error instanceof Error ? error.message : "failed"})`);
@@ -504,11 +510,30 @@ export class AgentControlSession {
 
   private async firefoxCall(profileId: string, operation: string, payload: Record<string, unknown>): Promise<unknown> {
     const launch = this.deps.store.getLaunch(profileId) as (ReturnType<ProfileStore["getLaunch"]> & FirefoxLaunch) | null;
-    if (!isFirefoxLaunch(launch)) throw agentError("browser_not_firefox", "This profile is not running in Firefox");
+    if (!isFirefoxEngine(launch)) throw agentError("browser_not_firefox", "This profile is not running in Firefox");
     if (!(await this.deps.launcher.certifiedActive(profileId).catch(() => false))) {
       throw agentError("browser_not_running", "This Firefox profile is not safely running");
     }
-    return await (this.deps.firefoxCall ?? callFirefoxOwner)(launch.firefoxOwner, operation, payload);
+    let owner: FirefoxOwner | undefined;
+    if (this.deps.acquireFirefoxOwner) {
+      let lease = this.leasedOwners.get(profileId);
+      if (lease && lease.active()) {
+        lease.touch?.();
+      } else {
+        this.leasedOwners.delete(profileId);
+        try {
+          lease = (await this.deps.acquireFirefoxOwner(profileId)) ?? undefined;
+        } catch (error: any) {
+          if (error?.code === "bidi_session_occupied") throw agentError("bidi_session_occupied", error.message);
+          throw error;
+        }
+        if (lease) this.leasedOwners.set(profileId, lease);
+      }
+      owner = lease?.owner;
+    }
+    owner ??= launch.firefoxOwner;
+    if (!owner) throw agentError("browser_not_firefox", "This profile is not running in Firefox");
+    return await (this.deps.firefoxCall ?? callFirefoxOwner)(owner, operation, payload);
   }
 
   private async listProfiles(): Promise<SafeProfile[]> {
@@ -716,6 +741,11 @@ export class AgentControlSession {
           this.openedByConnection.delete(profileId);
           this.openedEndpoints.delete(profileId);
           throw agentError("browser_changed", "The browser instance changed; the current browser was left open");
+        }
+        const leased = this.leasedOwners.get(profileId);
+        if (leased) {
+          this.leasedOwners.delete(profileId);
+          await leased.release().catch(() => {});
         }
         let closed: boolean;
         let sync: "complete" | "pending" | "conflict" | undefined;

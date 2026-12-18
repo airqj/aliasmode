@@ -16,6 +16,7 @@ import { proxyIdentityKey } from "../proxy.ts";
 import type { LaunchInfo, Profile, ProxySpec } from "../types.ts";
 import type { ProfileStore } from "../store.ts";
 import { syncRuyipageFirefoxAddons, type SyncFirefoxAddonsResult } from "./firefox-addons.ts";
+import { getOrCreateOwnerLeaseManager } from "./owner-lease.ts";
 import {
   FPFILE,
   disableStaleGeolocation,
@@ -116,6 +117,7 @@ export function wrapLauncherWithRuyipage(
   const origCertifySurvivors = launcher.certifySurvivors.bind(launcher);
   const origReconcileOrphans = launcher.reconcileOrphans.bind(launcher);
   const origProfileDeletionBlocked = launcher.profileDeletionBlocked.bind(launcher);
+  const ownerLeases = getOrCreateOwnerLeaseManager(launcher, store);
 
   const closeRelay = (id: string) => {
     const relay = relays.get(id);
@@ -140,6 +142,7 @@ export function wrapLauncherWithRuyipage(
     if (!isRuyipageDir(dirOf(id))) return launch;
     const alive = await runner.isProcessAlive(launch.pid, launch.userDataDir || dirOf(id), launch.debugPort);
     if (alive) return launch;
+    await ownerLeases.forceReleaseAll(id).catch(() => {});
     closeRelay(id);
     await forwards.close(id);
     store.clearLaunch(id);
@@ -199,6 +202,7 @@ export function wrapLauncherWithRuyipage(
         fpfilePath: join(dir, FPFILE),
         bidiPort: port,
         extraArgs: args ?? [],
+        headless: Boolean(opts.headless),
       });
       const spawned = runner.spawnFirefox({ binary: binary.path, args: launchArgs, stderrLogPath });
       pid = spawned.pid;
@@ -217,11 +221,17 @@ export function wrapLauncherWithRuyipage(
         userDataDir: dir,
         binarySha256: "ruyipage",
         personaDigest: "ruyipage",
-        headless: false,
+        headless: Boolean(opts.headless),
       });
       await runner.waitReady(pid, port, RuyipageBidiReadyTimeoutMs());
+      if (process.env.ALIASMODE_RUYIPAGE_EAGER_OWNER === "1" && process.env.ALIASMODE_RUYIPAGE_DISABLE_OWNER !== "1") {
+        await ownerLeases.acquire(id, { idleTimeoutMs: 0 }).catch((err) => {
+          log(`ruyipage eager owner attach failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
       return { ws, port };
     } catch (error) {
+      await ownerLeases.forceReleaseAll(id).catch(() => {});
       if (pid !== null) await runner.stopProcess(pid, dir).catch(() => false);
       store.clearLaunch(id);
       closeRelay(id);
@@ -281,6 +291,7 @@ export function wrapLauncherWithRuyipage(
 
     const stopPromise = (async () => {
       if (startAtStop) await startAtStop.catch(() => undefined);
+      await ownerLeases.forceReleaseAll(id).catch(() => {});
       const launch = store.getLaunch(id);
       if (launch) {
         const ok = await runner.stopProcess(launch.pid, launch.userDataDir || dirOf(id));
@@ -336,6 +347,7 @@ export function wrapLauncherWithRuyipage(
       const dir = launch.userDataDir || dirOf(launch.profileId);
       const alive = await runner.isProcessAlive(launch.pid, dir, launch.debugPort);
       if (!alive || !launch.binaryPath || !launch.binarySha256 || !launch.personaDigest) {
+        await ownerLeases.forceReleaseAll(launch.profileId).catch(() => {});
         if (alive) await runner.stopProcess(launch.pid, dir).catch(() => false);
         store.clearLaunch(launch.profileId);
         closeRelay(launch.profileId);
@@ -347,6 +359,7 @@ export function wrapLauncherWithRuyipage(
       const profile = store.getProfile(launch.profileId);
       if (profile && needsRuyiRelay(profile.proxy) && profile.proxy && !relays.has(launch.profileId)) {
         if (!launch.relayPort) {
+          await ownerLeases.forceReleaseAll(launch.profileId).catch(() => {});
           await runner.stopProcess(launch.pid, dir).catch(() => false);
           store.clearLaunch(launch.profileId);
           await forwards.close(launch.profileId);
@@ -367,6 +380,7 @@ export function wrapLauncherWithRuyipage(
           );
           relays.set(launch.profileId, rebound);
         } catch {
+          await ownerLeases.forceReleaseAll(launch.profileId).catch(() => {});
           await runner.stopProcess(launch.pid, dir).catch(() => false);
           store.clearLaunch(launch.profileId);
           closeRelay(launch.profileId);
@@ -374,6 +388,9 @@ export function wrapLauncherWithRuyipage(
           stoppedBeforeUpstream++;
           continue;
         }
+      }
+      if ((launch as LaunchInfo & { firefoxOwner?: unknown }).firefoxOwner) {
+        await ownerLeases.forceReleaseAll(launch.profileId).catch(() => {});
       }
       ruyipageCertified++;
     }
@@ -399,6 +416,7 @@ export function wrapLauncherWithRuyipage(
       }
       const alive = await runner.isProcessAlive(launch.pid, launch.userDataDir || dirOf(launch.profileId), launch.debugPort);
       if (alive) continue;
+      await ownerLeases.forceReleaseAll(launch.profileId).catch(() => {});
       closeRelay(launch.profileId);
       await forwards.close(launch.profileId);
       store.clearLaunch(launch.profileId);

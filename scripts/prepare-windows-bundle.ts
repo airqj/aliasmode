@@ -215,6 +215,7 @@ export function stageAgentRuntime(cwd: string, playwrightRoot: string): void {
   cpSync(join(cwd, "playwright-worker.mjs"), join(playwrightRoot, "worker.mjs"));
   cpSync(join(cwd, "playwright-worker.mjs"), join(playwrightRoot, "playwright-worker.mjs"));
   cpSync(join(cwd, "firefox-worker.mjs"), join(playwrightRoot, "firefox-worker.mjs"));
+  cpSync(join(cwd, "ruyipage-ext", "bidi-owner-worker.mjs"), join(playwrightRoot, "ruyipage-bidi-worker.mjs"));
 
   const agentRoot = join(playwrightRoot, "agent");
   mkdirSync(agentRoot, { recursive: true });

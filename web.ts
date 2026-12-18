@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import trayPanel from "./web/tray-panel.html";
 import index from "./web/index.html";
 import { profileDisplayNo, type Launcher } from "./launcher.ts";
-import { createRuyipageInterceptor } from "./ruyipage-ext/index.ts";
+import { createRuyipageInterceptor, ruyipageOwnerAcquirer } from "./ruyipage-ext/index.ts";
 import type { ProfileStore } from "./store.ts";
 import type { RemoteCoordinator } from "./remote.ts";
 import type { AppConfigStore } from "./app-config.ts";
@@ -317,10 +317,12 @@ export function serveDashboard(opts: DashboardServerOptions) {
   const admission = opts.lifecycleAdmission ?? new LifecycleAdmissionController(opts.lifecycleAdmissionOptions);
   const lifecycle = { admission };
   const agentNonce = opts.agentNonce;
+  const acquireFirefoxOwner = !opts.remote && !opts.cloudBrowser ? ruyipageOwnerAcquirer(launcher, store) : undefined;
   const agentControlDeps: AgentControlDeps = {
     launcher,
     store,
     admission,
+    acquireFirefoxOwner,
     remote: opts.remote,
     cloudBrowser: opts.cloudBrowser,
     cloudConnection: opts.cloudConnection,
@@ -333,7 +335,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
     ? new PythonRuntime(join(opts.paths!.root, "runtimes"), { log })
     : undefined;
   const runner = library && agentNonce ? new ScriptSupervisor({
-    root: opts.paths!.root, library, launcher, store, admission, python,
+    root: opts.paths!.root, library, launcher, store, admission, python, acquireFirefoxOwner,
     remote: opts.remote, cloudBrowser: opts.cloudBrowser, cloudConnection: opts.cloudConnection, log,
   }) : undefined;
   const scriptBusy = (profileId: string) => runner?.usesProfile(profileId) ?? false;

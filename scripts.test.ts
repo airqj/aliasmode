@@ -1019,3 +1019,60 @@ test("opening a profile from the dashboard queues its run-on-open script", async
   expect(response?.status).toBe(200);
   expect(queued).toEqual(["p1"]);
 });
+
+test("ScriptSupervisor acquires and releases optional acquireFirefoxOwner when launch has no firefoxOwner", async () => {
+  const { createServer } = await import("node:http");
+  const { PLAYWRIGHT_PROTOCOL_VERSION } = await import("./playwright-runtime.ts");
+  let released = 0;
+  let acquired = 0;
+  const srv = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ version: PLAYWRIGHT_PROTOCOL_VERSION, ok: true, result: { endpoint: "ws://127.0.0.1:59997/pw" } }));
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = (srv.address() as { port: number }).port;
+  try {
+    const directory = root();
+    const library = new ScriptLibrary(directory, false);
+    const created = await library.save({ ...input, name: "s", language: "javascript", source: "async () => {}" });
+    const executedInputs: unknown[] = [];
+    const supervisor = new ScriptSupervisor({
+      root: directory,
+      library,
+      execute: async (execInput) => { executedInputs.push(execInput.input); },
+      store: {
+        getProfile: (id: string) => ({ id, name: id, group: "", platform: "" }),
+        getLaunch: () => ({
+          ws: "ws://127.0.0.1:16000/session",
+          debugPort: 16000,
+          engine: "firefox",
+          firefoxOwner: { endpoint: "http://127.0.0.1:50000/", token: "existing", generation: "g0", pid: 2, browserPid: 2 },
+        }),
+        listAgentTemporary: () => [],
+      } as any,
+      launcher: {
+        certifiedActive: async () => true,
+        start: async () => ({ ws: "ws://127.0.0.1:16000/session", port: 16000 }),
+        stop: async () => true,
+      } as any,
+      admission: { run: async (_: unknown, work: () => Promise<unknown>) => work() } as any,
+      acquireFirefoxOwner: async () => {
+        acquired++;
+        return {
+          owner: { endpoint: `http://127.0.0.1:${port}/`, token: "t", generation: "g", pid: 1, browserPid: 1 },
+          active: () => true,
+          release: async () => { released++; },
+        };
+      },
+    });
+    supervisor.start({ scriptId: created.id, profileIds: ["a"], inputs: {}, useCredentials: false, concurrency: 1 });
+    await supervisor.settled();
+    const done = supervisor.status();
+    expect(done?.profiles[0]?.status).toBe("succeeded");
+    expect(acquired).toBe(1);
+    expect(released).toBe(1);
+    expect((executedInputs[0] as any)?.endpoint).toBe("ws://127.0.0.1:59997/pw");
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});

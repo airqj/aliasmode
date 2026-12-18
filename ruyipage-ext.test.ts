@@ -12,6 +12,7 @@ import { commandLineMatchesProfile, probeRuyipageProcess } from "./ruyipage-ext/
 import {
   FPFILE,
   META,
+  RuyipageOwnerLeaseManager,
   buildRuyipageLaunchArgs,
   createRuyipageInterceptor,
   disableStaleGeolocation,
@@ -785,4 +786,216 @@ test("startRuyipage with default addon & user.js hooks writes xpi, tracking file
   expect(launcherLogs).toEqual([
     `profile ruyi-real-addons: assigned add-on ${missingId} not installed on this device; skipped`,
   ]);
+});
+
+test("startRuyipage attaches no sidecar by default and passes opts.headless", async () => {
+  seedProfile("ruyi-headless");
+  ruyiDir("ruyi-headless");
+  let spawnedArgs: string[] = [];
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(), {
+    resolveBinary: () => ({ path: "/fake/firefox", major: 161 }),
+    spawnFirefox: ({ args }) => {
+      spawnedArgs = args;
+      return { pid: 9010 };
+    },
+    waitReady: async () => {},
+    isProcessAlive: async () => true,
+    stopProcess: async () => true,
+    syncFirefoxAddons: () => {},
+    syncUserJs: () => {},
+  });
+
+  await launcher.start("ruyi-headless", undefined, { headless: true });
+  expect(spawnedArgs).toContain("-headless");
+  const launch = store.getLaunch("ruyi-headless") as any;
+  expect(launch?.headless).toBe(true);
+  expect(launch?.firefoxOwner).toBeUndefined();
+});
+
+test("launcher lifecycle cleans up leftover firefoxOwner on stop, dead active, certifySurvivors, and reconcileOrphans", async () => {
+  seedProfile("ruyi-cleanup-1");
+  seedProfile("ruyi-cleanup-2");
+  seedProfile("ruyi-cleanup-3");
+  const owner = (gen: string) => ({
+    endpoint: "http://127.0.0.1:59999/",
+    token: "tok",
+    generation: gen,
+    pid: 999991,
+    browserPid: 9001,
+  });
+
+  let alive1 = true;
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(), {
+    resolveBinary: () => ({ path: "/fake/firefox", major: 161 }),
+    spawnFirefox: () => ({ pid: 9011 }),
+    waitReady: async () => {},
+    isProcessAlive: async (_pid, dir) => (dir.endsWith("ruyi-cleanup-1") ? alive1 : false),
+    stopProcess: async () => true,
+    syncFirefoxAddons: () => {},
+    syncUserJs: () => {},
+  });
+
+  store.recordLaunch({
+    profileId: "ruyi-cleanup-1",
+    engine: "firefox",
+    pid: 9011,
+    debugPort: 16011,
+    ws: "ws://127.0.0.1:16011/session",
+    startedAt: 1000,
+    binaryPath: "/fake/firefox",
+    userDataDir: ruyiDir("ruyi-cleanup-1"),
+    binarySha256: "ruyipage",
+    personaDigest: "ruyipage",
+    headless: false,
+    firefoxOwner: owner("g1"),
+  });
+  // Restart survive path: alive1 === true, leftover firefoxOwner should be cleared while keeping launch
+  const cert = await launcher.certifySurvivors();
+  expect(cert.certified).toBe(1);
+  expect((store.getLaunch("ruyi-cleanup-1") as any)?.firefoxOwner).toBeUndefined();
+
+  // Dead path via liveRuyipageLaunch (active)
+  alive1 = false;
+  expect(await launcher.active("ruyi-cleanup-1")).toBe(false);
+  expect(store.getLaunch("ruyi-cleanup-1")).toBeNull();
+
+  // stop() cleans up owner
+  store.recordLaunch({
+    profileId: "ruyi-cleanup-2",
+    engine: "firefox",
+    pid: 9012,
+    debugPort: 16012,
+    ws: "ws://127.0.0.1:16012/session",
+    startedAt: 2000,
+    binaryPath: "/fake/firefox",
+    userDataDir: ruyiDir("ruyi-cleanup-2"),
+    binarySha256: "ruyipage",
+    personaDigest: "ruyipage",
+    headless: false,
+    firefoxOwner: owner("g2"),
+  });
+  expect(await launcher.stop("ruyi-cleanup-2")).toBe(true);
+  expect(store.getLaunch("ruyi-cleanup-2")).toBeNull();
+
+  // reconcileOrphans cleans up owner
+  store.recordLaunch({
+    profileId: "ruyi-cleanup-3",
+    engine: "firefox",
+    pid: 9013,
+    debugPort: 16013,
+    ws: "ws://127.0.0.1:16013/session",
+    startedAt: 3000,
+    binaryPath: "/fake/firefox",
+    userDataDir: ruyiDir("ruyi-cleanup-3"),
+    binarySha256: "ruyipage",
+    personaDigest: "ruyipage",
+    headless: false,
+    firefoxOwner: owner("g3"),
+  });
+  const rec = await launcher.reconcileOrphans();
+  expect(rec.cleared).toBe(1);
+  expect(store.getLaunch("ruyi-cleanup-3")).toBeNull();
+});
+
+test("api-interceptor handles ruyipage /browser/cookies, /browser/stop, and drops ws.playwright on LAN forwarding", async () => {
+  seedProfile("ruyi-api");
+  const dir = ruyiDir("ruyi-api");
+  store.recordLaunch({
+    profileId: "ruyi-api",
+    engine: "firefox",
+    pid: 9020,
+    debugPort: 16020,
+    ws: "ws://127.0.0.1:16020/session",
+    startedAt: 5000,
+    binaryPath: "/fake/firefox",
+    userDataDir: dir,
+    binarySha256: "ruyipage",
+    personaDigest: "ruyipage",
+    headless: false,
+  });
+
+  let stopOwnerCount = 0;
+  let startOwnerCount = 0;
+  const fakeOwner = {
+    endpoint: "http://127.0.0.1:59998/",
+    token: "tok",
+    generation: "g-api",
+    pid: 999998,
+    browserPid: 9020,
+  };
+  const baseLauncher = fakeLauncher();
+  baseLauncher.certifiedActive = async () => true;
+  const ownerLeases = new RuyipageOwnerLeaseManager({
+    launcher: baseLauncher,
+    store,
+    probeStatus: async () => ({ ready: true, message: "" }),
+    startOwner: async () => { startOwnerCount++; return fakeOwner; },
+    stopOwner: async () => { stopOwnerCount++; },
+    callOwner: async () => ({ ok: true }) as any,
+    resolveBinary: () => ({ path: "/fake/firefox" }),
+  });
+
+  const interceptor = createRuyipageInterceptor({
+    store,
+    launcher: baseLauncher,
+    ownerLeases,
+    callOwner: async (_owner, op, payload) => {
+      expect(op).toBe("cookie-harvest");
+      expect(payload).toEqual({ urls: ["https://example.com"] });
+      return [{ name: "sid", value: "v1" }] as any;
+    },
+    resolveForwardTarget: () => ({ listenHost: "192.168.1.10", publicHost: "192.168.1.10" }),
+    ensureForwarder: async () => ({ listenHost: "192.168.1.10", targetPort: 16020, host: "192.168.1.10", port: 17777, publicHost: "192.168.1.10" }),
+  });
+
+  // 1) /api/v1/browser/cookies acquires and immediately releases
+  const cookiesRes = await interceptor(
+    new Request("http://127.0.0.1:50400/api/v1/browser/cookies?user_id=ruyi-api&urls=https://example.com"),
+    async () => new Response("unexpected", { status: 500 }),
+  );
+  expect(cookiesRes.status).toBe(200);
+  expect(await cookiesRes.json()).toEqual({
+    code: 0,
+    msg: "success",
+    data: { cookies: [{ name: "sid", value: "v1" }] },
+  });
+  expect(startOwnerCount).toBe(1);
+  expect(stopOwnerCount).toBe(1);
+  expect((store.getLaunch("ruyi-api") as any)?.firefoxOwner).toBeUndefined();
+
+  // 2) /api/v1/browser/active LAN forwarding removes ws.playwright instead of rewriting it
+  const activeRes = await interceptor(
+    new Request("http://192.168.1.10:50400/api/v1/browser/active?user_id=ruyi-api"),
+    async () => Response.json({
+      code: 0,
+      msg: "success",
+      data: {
+        status: "Active",
+        debug_port: "16020",
+        ws: {
+          puppeteer: "ws://127.0.0.1:16020/session",
+          playwright: "ws://127.0.0.1:54321/abc",
+        },
+        webSocketUrl: "ws://127.0.0.1:16020/session",
+      },
+    }),
+  );
+  const activeBody = await activeRes.json() as any;
+  expect(activeBody.data.ws.puppeteer).toBe("ws://192.168.1.10:17777/session");
+  expect(activeBody.data.ws.playwright).toBeUndefined();
+  expect(activeBody.data.public_debug_port).toBe("17777");
+
+  // 3) /api/v1/browser/stop releases any leftover owner BEFORE next()
+  store.recordLaunch({ ...(store.getLaunch("ruyi-api")!), firefoxOwner: fakeOwner });
+  let sawOwnerInNext: unknown = "unset";
+  const stopRes = await interceptor(
+    new Request("http://127.0.0.1:50400/api/v1/browser/stop?user_id=ruyi-api"),
+    async () => {
+      sawOwnerInNext = (store.getLaunch("ruyi-api") as any)?.firefoxOwner;
+      return Response.json({ code: 0, msg: "success", data: {} });
+    },
+  );
+  expect(stopRes.status).toBe(200);
+  expect(sawOwnerInNext).toBeUndefined();
+  expect(stopOwnerCount).toBe(2);
 });

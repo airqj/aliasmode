@@ -397,6 +397,7 @@ export function buildRuyipageLaunchArgs(a: {
   fpfilePath: string;
   bidiPort: number;
   extraArgs: string[];
+  headless?: boolean;
 }): string[] {
   const extra = normalizeRuyipageExtraArgs(a.extraArgs);
   return [
@@ -406,6 +407,7 @@ export function buildRuyipageLaunchArgs(a: {
     "--new-instance",
     "-remote-allow-system-access",
     "--remote-debugging-port", String(a.bidiPort),
+    ...(a.headless ? ["-headless"] : []),
     "-url", "about:blank",
     ...extra,
   ];

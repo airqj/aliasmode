@@ -471,6 +471,7 @@ export class ScriptSupervisor {
         const warn = (text: string) => { item.warning = item.warning ? `${item.warning}; ${text}` : text; };
         let owned = false;
         let endpoint: string | undefined;
+        let firefoxLease: { owner: FirefoxOwner; release: () => Promise<void> } | null = null;
         const call = async (method: string) => {
           const response = await session.enqueue(JSON.stringify({
             protocol: AGENT_CONTROL_PROTOCOL, id: 1, method,
@@ -516,9 +517,13 @@ export class ScriptSupervisor {
             credentials: request.useCredentials ? Object.fromEntries(CREDENTIAL_FIELDS.map((key) => [key, (profile as unknown as Record<string, string>)[key] ?? ""])) : null,
           };
           if (opened.engine === "firefox") {
+            if (this.options.acquireFirefoxOwner) {
+              firefoxLease = await this.options.acquireFirefoxOwner(item.id);
+            }
             const launch = this.options.store.getLaunch(item.id) as { firefoxOwner?: FirefoxOwner } | null;
-            if (!launch?.firefoxOwner) throw new ScriptError("Firefox browser owner is unavailable", 503);
-            const { endpoint } = await callFirefoxOwner<{ endpoint?: unknown }>(launch.firefoxOwner, "playwright-endpoint", {}, { signal });
+            const owner = firefoxLease?.owner ?? launch?.firefoxOwner;
+            if (!owner) throw new ScriptError("Firefox browser owner is unavailable", 503);
+            const { endpoint } = await callFirefoxOwner<{ endpoint?: unknown }>(owner, "playwright-endpoint", {}, { signal });
             if (typeof endpoint !== "string" || !endpoint) throw new ScriptError("Firefox browser endpoint is unavailable", 503);
             await (this.options.execute ?? executeScript)({
               scriptPath: path, language: script.language, logFd: fd, signal, python,
@@ -535,6 +540,7 @@ export class ScriptSupervisor {
           item.status = signal.aborted ? "cancelled" : "failed";
           if (!signal.aborted) item.error = error instanceof Error ? error.message : "Script failed";
         } finally {
+          await firefoxLease?.release().catch(() => {});
           if (owned) {
             try {
               const closed = await call("browser.close");

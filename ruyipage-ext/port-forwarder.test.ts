@@ -465,7 +465,7 @@ test("api-interceptor rewrites LAN start/active responses, keeps loopback untouc
   const lanBody = await lanRes.json();
   expect(ensureCalls).toBe(1);
   expect(lanBody.data.ws.puppeteer).toBe("ws://192.168.1.20:15001/session");
-  expect(lanBody.data.ws.playwright).toBe("ws://192.168.1.20:15001/session");
+  expect(lanBody.data.ws.playwright).toBeUndefined();
   expect(lanBody.data.webSocketUrl).toBe("ws://192.168.1.20:15001/session");
   expect(lanBody.data.debug_port).toBe("9400");
   expect(lanBody.data.public_debug_port).toBe("15001");

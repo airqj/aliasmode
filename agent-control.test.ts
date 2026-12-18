@@ -678,3 +678,51 @@ test("a new identity runs as cleanup and the connection keeps owning the browser
     .toMatchObject({ ok: false, error: { code: "profile_not_found" } });
   store.close();
 });
+
+test("AgentControlSession uses optional acquireFirefoxOwner, maps bidi_session_occupied, and releases on disconnect", async () => {
+  const store = new ProfileStore(":memory:");
+  const profile = buildNewProfile({ engine: "firefox", name: "ruyi" }, () => false);
+  store.upsertProfile(profile);
+  store.recordLaunch({ profileId: profile.id, engine: "firefox", pid: 11, debugPort: 16000, ws: "ws://127.0.0.1:16000/session", startedAt: 1 });
+
+  let acquireCount = 0;
+  let releaseCount = 0;
+  let touchCount = 0;
+  let occupied = false;
+  const session = new AgentControlSession({
+    launcher: { certifiedActive: async () => true, stop: async () => true } as any,
+    store,
+    admission: { run: async (_: unknown, fn: () => Promise<unknown>) => fn() } as any,
+    firefoxCall: async (_owner, op) => ({ op }),
+    acquireFirefoxOwner: async () => {
+      acquireCount++;
+      if (occupied) {
+        const err = new Error("occupied") as Error & { code: string };
+        err.code = "bidi_session_occupied";
+        throw err;
+      }
+      return {
+        owner: { endpoint: "http://127.0.0.1:50000/", token: "t", generation: "g", pid: 1, browserPid: 1 },
+        active: () => true,
+        touch: () => { touchCount++; },
+        release: async () => { releaseCount++; },
+      };
+    },
+  });
+
+  occupied = true;
+  const errRes = await session.enqueue(wire("firefox.tools.list", { profileId: profile.id }));
+  expect(errRes).toMatchObject({ ok: false, error: { code: "bidi_session_occupied" } });
+
+  occupied = false;
+  expect(await session.enqueue(wire("firefox.tools.list", { profileId: profile.id }))).toMatchObject({ ok: true });
+  store.recordLaunch({ ...store.getLaunch(profile.id)!, firefoxOwner: { endpoint: "http://127.0.0.1:50000/", token: "t", generation: "g", pid: 1, browserPid: 1 } } as any);
+  expect(await session.enqueue(wire("firefox.tools.call", { profileId: profile.id, name: "browser_snapshot" }))).toMatchObject({ ok: true });
+  expect(acquireCount).toBe(2);
+  expect(touchCount).toBe(1);
+  expect(releaseCount).toBe(0);
+
+  await session.disconnect();
+  expect(releaseCount).toBe(1);
+  store.close();
+});
