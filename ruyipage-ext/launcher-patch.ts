@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Launcher, LaunchGeneration, LaunchStartOptions, LaunchStartResult } from "../launcher.ts";
-import { allocatePort } from "../ports.ts";
+import { probePortFree } from "../ports.ts";
 import type { ProxyRelay } from "../proxy-relay.ts";
 import { startProxyRelay } from "../proxy-relay.ts";
 import { proxyIdentityKey } from "../proxy.ts";
@@ -17,6 +17,14 @@ import type { LaunchInfo, Profile, ProxySpec } from "../types.ts";
 import type { ProfileStore } from "../store.ts";
 import { syncRuyipageFirefoxAddons, type SyncFirefoxAddonsResult } from "./firefox-addons.ts";
 import { getOrCreateOwnerLeaseManager } from "./owner-lease.ts";
+import {
+  allocatePinnedPort,
+  bidiPortRegistryFor,
+  bidiWsUrl,
+  resolveBidiPortRange,
+  stripCallerDebugPortArgs,
+  type BidiPortRange,
+} from "./bidi-port-registry.ts";
 import {
   FPFILE,
   disableStaleGeolocation,
@@ -79,24 +87,34 @@ export function effectiveRuyipageProxy(proxy: ProxySpec | null, relay: ProxyRela
   return { type: "http", host: "127.0.0.1", port: String(relay.port), user: "", pass: "" };
 }
 
+export interface RuyipageBidiHooks {
+  probePort?: (port: number) => boolean;
+  bidiPortRange?: BidiPortRange;
+}
+
 export interface RuyipageLauncherInternals {
   __ruyipageStartsInFlight: Map<string, StartEntry>;
   __ruyipageStopsInFlight: Map<string, Promise<boolean>>;
   __ruyipageRelays: Map<string, ProxyRelay>;
 }
 
+const WRAPPED_FIREFOX_RUNTIME_OWNER = Symbol("aliasmodeBidiPortOwner");
+
 export function wrapLauncherWithRuyipage(
   launcher: Launcher,
-  hooks: Partial<RuyipageRunnerHooks> = {},
+  hooks: Partial<RuyipageRunnerHooks> & RuyipageBidiHooks = {},
 ): Launcher {
   const runner: RuyipageRunnerHooks = { ...DEFAULT_HOOKS, ...hooks };
   const store = (launcher as unknown as { store: ProfileStore }).store;
   const rawLog = (launcher as unknown as { log?: (msg: string) => void }).log;
   const log = typeof rawLog === "function" ? rawLog.bind(launcher) : (m: string) => console.log(`[aliasmode] ${m}`);
   const dirOf = (id: string) => launcher.userDataDir(id);
-  const bidiPortRange =
-    (launcher as unknown as { bidiPortRange?: { start: number; end: number } }).bidiPortRange
-    ?? { start: 15000, end: 19999 };
+  const registry = bidiPortRegistryFor(launcher, store);
+  const probePort =
+    hooks.probePort
+    ?? (launcher as unknown as { portProbeFn?: (port: number) => boolean }).portProbeFn
+    ?? probePortFree;
+  const bidiPortRange = resolveBidiPortRange(launcher, hooks.bidiPortRange);
 
   const startsInFlight = new Map<string, StartEntry>();
   const stopsInFlight = new Map<string, Promise<boolean>>();
@@ -118,6 +136,50 @@ export function wrapLauncherWithRuyipage(
   const origReconcileOrphans = launcher.reconcileOrphans.bind(launcher);
   const origProfileDeletionBlocked = launcher.profileDeletionBlocked.bind(launcher);
   const ownerLeases = getOrCreateOwnerLeaseManager(launcher, store);
+
+  function ensureFirefoxRuntimeWrapped(): void {
+    const launcherAny = launcher as unknown as {
+      firefoxRuntime?: ({ start?: (input: any, hooks?: any) => Promise<any> } & Record<PropertyKey, any>) | undefined;
+    };
+    const runtime = launcherAny.firefoxRuntime;
+    if (!runtime || typeof runtime.start !== "function") return;
+    if (runtime[WRAPPED_FIREFOX_RUNTIME_OWNER] === launcher) return;
+    const origRuntimeStart = runtime.start.bind(runtime);
+    launcherAny.firefoxRuntime = {
+      ...runtime,
+      [WRAPPED_FIREFOX_RUNTIME_OWNER]: launcher,
+      start: async (input: any, runtimeHooks?: any) => {
+        const profileId = String(input?.profileId ?? "");
+        if (!profileId) return origRuntimeStart(input, runtimeHooks);
+        registry.prune(new Set(store.listProfiles().map((p) => p.id)));
+        const preferred = registry.get(profileId);
+        const port = allocatePinnedPort({
+          range: bidiPortRange,
+          preferred,
+          inUse: registry.portsExcept(profileId),
+          probe: probePort,
+        });
+        if (port !== preferred) registry.set(profileId, port);
+        log(`${profileId}: WebDriver BiDi port ${port}${port === preferred ? " (pinned)" : ""}`);
+        const rawArgs = Array.isArray(input.args)
+          ? input.args.filter((arg: unknown): arg is string => typeof arg === "string")
+          : [];
+        const baseArgs = stripCallerDebugPortArgs(rawArgs) ?? [];
+        try {
+          return await origRuntimeStart(
+            { ...input, args: [...baseArgs, `--remote-debugging-port=${port}`] },
+            runtimeHooks,
+          );
+        } catch (error) {
+          if (preferred === null && registry.get(profileId) === port) {
+            registry.delete(profileId);
+          }
+          throw error;
+        }
+      },
+    };
+  }
+  ensureFirefoxRuntimeWrapped();
 
   const closeRelay = (id: string) => {
     const relay = relays.get(id);
@@ -160,13 +222,15 @@ export function wrapLauncherWithRuyipage(
       return { ws: existing.ws, port: existing.debugPort, reattached: true };
     }
 
-    const prevPort = store.getBidiPort(id);
-    const port = allocatePort({
-      ...bidiPortRange,
-      inUse: store.bidiPortsExcept(id),
-      preferred: prevPort ?? undefined,
+    registry.prune(new Set(store.listProfiles().map((p) => p.id)));
+    const prevPort = registry.get(id);
+    const port = allocatePinnedPort({
+      range: bidiPortRange,
+      preferred: prevPort,
+      inUse: registry.portsExcept(id),
+      probe: probePort,
     });
-    if (port !== prevPort) store.setBidiPort(id, port);
+    if (port !== prevPort) registry.set(id, port);
 
     // Proxy changes invalidate any geolocation resolved for the previous exit.
     const proxyKey = proxyIdentityKey(profile.proxy);
@@ -208,7 +272,7 @@ export function wrapLauncherWithRuyipage(
       pid = spawned.pid;
       const prevLaunch = store.getLaunch(id);
       const startedAt = Math.max(Date.now(), (prevLaunch?.startedAt ?? 0) + 1);
-      const ws = `ws://127.0.0.1:${port}/session`;
+      const ws = bidiWsUrl(port);
       store.recordLaunch({
         profileId: id,
         engine: "firefox",
@@ -236,7 +300,11 @@ export function wrapLauncherWithRuyipage(
       store.clearLaunch(id);
       closeRelay(id);
       await forwards.close(id);
-      store.setBidiPort(id, prevPort ?? 0);
+      if (prevPort === null) {
+        if (registry.get(id) === port) registry.delete(id);
+      } else {
+        registry.set(id, prevPort);
+      }
       throw error;
     }
   }
@@ -246,9 +314,11 @@ export function wrapLauncherWithRuyipage(
     launchArgs?: string[],
     opts: LaunchStartOptions = {},
   ): Promise<LaunchStartResult> => {
-    if (!isRuyipageDir(dirOf(id))) return origStart(id, launchArgs, opts);
+    ensureFirefoxRuntimeWrapped();
+    const cleanedArgs = stripCallerDebugPortArgs(launchArgs);
+    if (!isRuyipageDir(dirOf(id))) return origStart(id, cleanedArgs, opts);
 
-    const argsKey = JSON.stringify(normalizeRuyipageExtraArgs(launchArgs ?? [])) + "|" + String(!!opts.headless);
+    const argsKey = JSON.stringify(normalizeRuyipageExtraArgs(cleanedArgs ?? [])) + "|" + String(!!opts.headless);
     const inflight = startsInFlight.get(id);
     if (inflight) {
       if (inflight.argsKey !== argsKey) {
@@ -262,7 +332,7 @@ export function wrapLauncherWithRuyipage(
     const entry: StartEntry = { argsKey, promise: Promise.resolve() as unknown as Promise<LaunchStartResult> };
     entry.promise = (async () => {
       if (stopping) await stopping.catch(() => false);
-      return startRuyipage(id, launchArgs, opts);
+      return startRuyipage(id, cleanedArgs, opts);
     })();
     startsInFlight.set(id, entry);
     try {

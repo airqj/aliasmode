@@ -9,6 +9,7 @@ import type { Launcher } from "./launcher.ts";
 import type { LaunchStartResult } from "./launcher.ts";
 import type { Profile } from "./types.ts";
 import { commandLineMatchesProfile, probeRuyipageProcess } from "./ruyipage-ext/process-runner.ts";
+import { bidiPortRegistryFor } from "./ruyipage-ext/bidi-port-registry.ts";
 import {
   FPFILE,
   META,
@@ -224,7 +225,7 @@ test("start launches ruyipage, records no firefoxOwner and keeps the BiDi port s
   const second = await launcher.start("ruyi-one");
   expect(spawns).toBe(2);
   expect(second.port).toBe(first.port);
-  expect(store.getBidiPort("ruyi-one")).toBe(first.port);
+  expect(bidiPortRegistryFor(launcher, store).get("ruyi-one")).toBe(first.port);
 });
 
 test("captureLocalSession is skipped for RuyiPage profiles and passes through otherwise", async () => {
@@ -310,17 +311,17 @@ test("stop called during start waits for the spawn and terminates it", async () 
   expect(store.getLaunch("ruyi-three")).toBeNull();
 });
 
-test("start failure rolls the port back to prev (or 0) and clears the launch", async () => {
+test("start failure rolls the port back to prev (or null) and clears the launch", async () => {
   seedProfile("ruyi-four");
   ruyiDir("ruyi-four");
-  store.setBidiPort("ruyi-four", 15410);
   const { hooks: h } = hooks({
     spawnFirefox: () => ({ pid: 7001 }),
     waitReady: async () => { throw new Error("BiDi timeout"); },
   });
   const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
+  bidiPortRegistryFor(launcher, store).set("ruyi-four", 15410);
   await expect(launcher.start("ruyi-four")).rejects.toThrow("BiDi timeout");
-  expect(store.getBidiPort("ruyi-four")).toBe(15410);
+  expect(bidiPortRegistryFor(launcher, store).get("ruyi-four")).toBe(15410);
   expect(store.getLaunch("ruyi-four")).toBeNull();
   expect(launcher.profileDeletionBlocked("ruyi-four")).toBe(false);
 
@@ -329,7 +330,7 @@ test("start failure rolls the port back to prev (or 0) and clears the launch", a
   seedProfile("ruyi-five");
   ruyiDir("ruyi-five");
   await expect(launcher2.start("ruyi-five")).rejects.toThrow("BiDi timeout");
-  expect(store.getBidiPort("ruyi-five")).toBeNull();
+  expect(bidiPortRegistryFor(launcher2, store).get("ruyi-five")).toBeNull();
 });
 
 test("reconcileOrphans clears dead ruyipage launches and keeps live ones", async () => {
