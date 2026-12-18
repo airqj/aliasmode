@@ -11,7 +11,11 @@ import { pathToFileURL } from "node:url";
 import trayPanel from "./web/tray-panel.html";
 import index from "./web/index.html";
 import { profileDisplayNo, type Launcher } from "./launcher.ts";
-import { createRuyipageInterceptor, ruyipageOwnerAcquirer } from "./ruyipage-ext/index.ts";
+import {
+  createRuyipageInterceptor,
+  decorateBidiResponse,
+  ruyipageOwnerAcquirer,
+} from "./ruyipage-ext/index.ts";
 import type { ProfileStore } from "./store.ts";
 import type { RemoteCoordinator } from "./remote.ts";
 import type { AppConfigStore } from "./app-config.ts";
@@ -198,8 +202,11 @@ async function handleAutomationRequest(
 ): Promise<Response> {
   const { launcher, store } = opts;
   const inner = () => handleAutomationRequestInner(req, opts, lifecycle);
-  // Remote hub and Cloud own the roster and browser control; RuyiPage integration stays local.
-  if (opts.remote || opts.cloudBrowser) return inner();
+  // Remote hub and Cloud own the roster and browser control; still decorate Firefox BiDi fields without LAN rewriting.
+  if (opts.remote || opts.cloudBrowser) {
+    const res = await inner();
+    return decorateBidiResponse(req, res, { launcher, store });
+  }
   return ruyipageInterceptorFor(launcher, store)(req, inner);
 }
 

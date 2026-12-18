@@ -34,6 +34,13 @@ import {
 } from "./meta-store.ts";
 import { needsRuyiRelay } from "./launcher-patch.ts";
 import {
+  bidiPortRegistryFor,
+  bidiWsUrl,
+  resolveBidiPortRange,
+  type BidiPortRange,
+  type BidiPortRegistry,
+} from "./bidi-port-registry.ts";
+import {
   generateRuyipageFpfileViaPython,
   resolveRuyipageFirefoxBinary,
   syncRuyipageUserJs,
@@ -68,6 +75,115 @@ export interface RuyipageInterceptorDeps {
   ) => Promise<RuyipageForwardEndpoint | null>;
   ownerLeases?: RuyipageOwnerLeaseManager;
   callOwner?: typeof callFirefoxOwner;
+  bidiPortRange?: BidiPortRange;
+}
+
+function parseDirectDebugPort(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : null;
+  }
+  if (typeof value === "string" && /^\d{1,5}$/.test(value.trim())) {
+    const port = Number(value.trim());
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+  }
+  return null;
+}
+
+/**
+ * Inject AdsPower-compatible WebDriver BiDi fields (`debug_port`, `webSocketUrl`, `ws.puppeteer`)
+ * into a Firefox `/browser/start` or `/browser/active` response `data` object.
+ *
+ * Returns `null` when `data.engine !== "firefox"` or when no valid BiDi port can be resolved.
+ * Native Firefox strictly reads from `registry` (never `launch.debugPort` or `ws.playwright`).
+ */
+export function injectFirefoxBidiFields(
+  data: Record<string, any>,
+  opts: {
+    profileId: string;
+    profile: Profile | null;
+    isRuyipage: boolean;
+    store: ProfileStore;
+    registry: BidiPortRegistry;
+  },
+): Record<string, any> | null {
+  if (data.engine !== "firefox") return null;
+  let port: number | null = opts.registry.get(opts.profileId);
+  if (port === null && opts.isRuyipage) {
+    const launchPort = opts.store.getLaunch(opts.profileId)?.debugPort;
+    port = parseDirectDebugPort(launchPort) ?? parseDirectDebugPort(data.debug_port);
+  }
+  if (port === null) return null;
+
+  const url = bidiWsUrl(port);
+  const next: Record<string, any> = {
+    ...data,
+    debug_port: String(port),
+    webSocketUrl: url,
+  };
+  const nextWs: Record<string, any> = isObject(data.ws) ? { ...data.ws } : {};
+  nextWs.puppeteer = url;
+  if (opts.isRuyipage) delete nextWs.playwright;
+  next.ws = nextWs;
+  return next;
+}
+
+/**
+ * Response-only BiDi decorator for remote/cloud browser control paths that bypass
+ * the full local Ruyipage interceptor (no LAN rewriting).
+ */
+export async function decorateBidiResponse(
+  req: Request,
+  res: Response,
+  deps: { launcher: Launcher; store: ProfileStore },
+): Promise<Response> {
+  if (!res.ok) return res;
+  const url = new URL(req.url);
+  if (url.pathname !== "/api/v1/browser/start" && url.pathname !== "/api/v1/browser/active") {
+    return res;
+  }
+  let payload: any;
+  try {
+    payload = await res.clone().json();
+  } catch {
+    return res;
+  }
+  if (!isObject(payload) || payload.code !== 0 || !isObject(payload.data)) return res;
+  const userId = url.searchParams.get("user_id") ?? "";
+  if (!userId) return res;
+  const profile = deps.store.getProfile(userId);
+  if (!profile) return res;
+  const ruyipage = isRuyipageDir(deps.launcher.userDataDir(userId));
+  const data = payload.data;
+
+  if (data.engine === "firefox") {
+    const injected = injectFirefoxBidiFields(data, {
+      profileId: userId,
+      profile,
+      isRuyipage: ruyipage,
+      store: deps.store,
+      registry: bidiPortRegistryFor(deps.launcher, deps.store),
+    });
+    if (!injected) return res;
+    payload.data = injected;
+    return Response.json(payload, { status: res.status });
+  }
+
+  if (ruyipage && url.pathname === "/api/v1/browser/start") {
+    const port = parseDirectDebugPort(data.debug_port);
+    if (port === null) return res;
+    const wsUrl = bidiWsUrl(port);
+    const nextWs: Record<string, any> = isObject(data.ws) ? { ...data.ws } : {};
+    nextWs.puppeteer = wsUrl;
+    payload.data = {
+      ...data,
+      debug_port: String(port),
+      webSocketUrl: wsUrl,
+      ws: nextWs,
+    };
+    return Response.json(payload, { status: res.status });
+  }
+
+  return res;
 }
 
 function isObject(value: unknown): value is Record<string, any> {
@@ -471,10 +587,8 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
     const target = resolveTarget(req);
     if (!target) return payload;
 
-    const portRange =
-      (deps.launcher as unknown as { bidiPortRange?: { start: number; end: number } }).bidiPortRange
-      ?? { start: 15000, end: 19999 };
-    const reservedPorts = deps.store.bidiPortsExcept(profileId);
+    const portRange = resolveBidiPortRange(deps.launcher, deps.bidiPortRange);
+    const reservedPorts = bidiPortRegistryFor(deps.launcher, deps.store).portsExcept(profileId);
     const endpoint = await ensureForward(profileId, target, localPort, {
       portRange,
       reservedPorts,
@@ -526,16 +640,38 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
     const userId = url.searchParams.get("user_id") ?? "";
     if (!userId) return res;
     const profile = deps.store.getProfile(userId);
+    if (!profile) return res;
     const dir = dirOf(userId);
-    if (!profile || !isRuyipageDir(dir)) return res;
-    payload.data = {
-      ...payload.data,
-      firefox_runtime: "ruyipage",
-      fingerprint_config: { ...fallbackMetaFromProfile(profile, dir).emulation },
-    };
-    const forwarded = await applyLanForwarding(req, userId, payload);
-    if (forwarded instanceof Response) return forwarded;
-    return Response.json(forwarded, { status: res.status });
+    const ruyipage = isRuyipageDir(dir);
+    const isFirefox = ruyipage || profile.engine === "firefox";
+    if (!isFirefox) return res;
+
+    let changed = false;
+    if (ruyipage) {
+      payload.data = {
+        ...payload.data,
+        firefox_runtime: "ruyipage",
+        fingerprint_config: { ...fallbackMetaFromProfile(profile, dir).emulation },
+      };
+      changed = true;
+    }
+    const injected = injectFirefoxBidiFields(payload.data, {
+      profileId: userId,
+      profile,
+      isRuyipage: ruyipage,
+      store: deps.store,
+      registry: bidiPortRegistryFor(deps.launcher, deps.store),
+    });
+    if (injected !== null) {
+      payload.data = injected;
+      changed = true;
+    }
+    if (ruyipage) {
+      const forwarded = await applyLanForwarding(req, userId, payload);
+      if (forwarded instanceof Response) return forwarded;
+      return Response.json(forwarded, { status: res.status });
+    }
+    return changed ? Response.json(payload, { status: res.status }) : res;
   }
 
   async function handleBrowserActive(
@@ -555,11 +691,30 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
     const userId = url.searchParams.get("user_id") ?? "";
     if (!userId) return res;
     const profile = deps.store.getProfile(userId);
+    if (!profile) return res;
     const dir = dirOf(userId);
-    if (!profile || !isRuyipageDir(dir)) return res;
-    const forwarded = await applyLanForwarding(req, userId, payload);
-    if (forwarded instanceof Response) return forwarded;
-    return Response.json(forwarded, { status: res.status });
+    const ruyipage = isRuyipageDir(dir);
+    const isFirefox = ruyipage || profile.engine === "firefox";
+    if (!isFirefox) return res;
+
+    let changed = false;
+    const injected = injectFirefoxBidiFields(payload.data, {
+      profileId: userId,
+      profile,
+      isRuyipage: ruyipage,
+      store: deps.store,
+      registry: bidiPortRegistryFor(deps.launcher, deps.store),
+    });
+    if (injected !== null) {
+      payload.data = injected;
+      changed = true;
+    }
+    if (ruyipage) {
+      const forwarded = await applyLanForwarding(req, userId, payload);
+      if (forwarded instanceof Response) return forwarded;
+      if (forwarded !== payload) return Response.json(forwarded, { status: res.status });
+    }
+    return changed ? Response.json(payload, { status: res.status }) : res;
   }
 
   async function handleBrowserCookies(url: URL, next: () => Promise<Response>): Promise<Response> {
@@ -617,10 +772,10 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
     if (req.method === "GET" && url.pathname === "/api/v1/user/list") {
       return handleList(req, next);
     }
-    if (req.method === "GET" && url.pathname === "/api/v1/browser/start") {
+    if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/v1/browser/start") {
       return handleBrowserStart(req, url, next);
     }
-    if (req.method === "GET" && url.pathname === "/api/v1/browser/active") {
+    if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/v1/browser/active") {
       return handleBrowserActive(req, url, next);
     }
     if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/v1/browser/cookies") {

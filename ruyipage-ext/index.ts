@@ -39,13 +39,28 @@ export {
   needsRuyiRelay,
   effectiveRuyipageProxy,
   removeRuyipageDataDir,
+  type RuyipageBidiHooks,
   type RuyipageRunnerHooks,
   type RuyipageLauncherInternals,
 } from "./launcher-patch.ts";
 export {
   createRuyipageInterceptor,
+  injectFirefoxBidiFields,
+  decorateBidiResponse,
   type RuyipageInterceptorDeps,
 } from "./api-interceptor.ts";
+export {
+  BidiPortRegistry,
+  BIDI_PORT_REGISTRY_FILE,
+  DEFAULT_BIDI_PORT_RANGE,
+  allocatePinnedPort,
+  bidiPortRegistryFor,
+  bidiWsUrl,
+  migrateLegacyBidiPorts,
+  resolveBidiPortRange,
+  stripCallerDebugPortArgs,
+  type BidiPortRange,
+} from "./bidi-port-registry.ts";
 export {
   PortForwarder,
   RuyipagePortForwards,
