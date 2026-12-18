@@ -174,6 +174,7 @@ export async function decorateBidiResponse(
     const wsUrl = bidiWsUrl(port);
     const nextWs: Record<string, any> = isObject(data.ws) ? { ...data.ws } : {};
     nextWs.puppeteer = wsUrl;
+    delete nextWs.playwright;
     payload.data = {
       ...data,
       debug_port: String(port),

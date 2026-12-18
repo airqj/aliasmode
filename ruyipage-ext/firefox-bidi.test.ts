@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseExport } from "../parse.ts";
 import { ProfileStore } from "../store.ts";
-import { Launcher } from "../launcher.ts";
+import { Launcher, type HostProcessSnapshot } from "../launcher.ts";
+import { handleRequest } from "../server.ts";
 import type { Profile } from "../types.ts";
 import {
   FPFILE,
@@ -364,6 +365,29 @@ describe("API interceptor & decorateBidiResponse (T12-T16, T19, T22)", () => {
     expect(body.data.webSocketUrl).toBe("ws://192.168.1.50:15601/session");
     expect(body.data.ws.puppeteer).toBe("ws://192.168.1.50:15601/session");
     expect(body.data.ws.playwright).toBeUndefined();
+
+    const activeRes = await interceptor(
+      new Request("http://192.168.1.50:50400/api/v1/browser/active?user_id=ruyi-lan", {
+        method: "POST",
+        headers: { host: "192.168.1.50:50400" },
+      }),
+      async () =>
+        Response.json({
+          code: 0,
+          data: {
+            status: "Active",
+            lifecycle: "running",
+            engine: "firefox",
+            capabilities: ["firefox-native"],
+          },
+        }),
+    );
+    const activeBody = await activeRes.json();
+    expect(activeBody.data.debug_port).toBe("15600");
+    expect(activeBody.data.public_debug_port).toBe("15601");
+    expect(activeBody.data.webSocketUrl).toBe("ws://192.168.1.50:15601/session");
+    expect(activeBody.data.ws.puppeteer).toBe("ws://192.168.1.50:15601/session");
+    expect(activeBody.data.ws.playwright).toBeUndefined();
   });
 
   test("T19 & T22: decorateBidiResponse decorates remote/cloud Firefox responses without LAN rewriting", async () => {
@@ -390,12 +414,12 @@ describe("API interceptor & decorateBidiResponse (T12-T16, T19, T22)", () => {
     expect(ffStartJson.data.ws.puppeteer).toBe("ws://127.0.0.1:15700/session");
     expect(ffStartJson.data.ws.playwright).toBe("ws://127.0.0.1:44444/pw");
 
-    // RuyiPage remote start without engine but valid debug_port
+    // RuyiPage remote start without engine but valid debug_port (strips ws.playwright)
     const ruyiStart = await decorateBidiResponse(
       new Request("http://192.168.1.50:50400/api/v1/browser/start?user_id=ruyi-remote"),
       Response.json({
         code: 0,
-        data: { debug_port: "15888", ws: { selenium: "http://127.0.0.1:15888" } },
+        data: { debug_port: "15888", ws: { selenium: "http://127.0.0.1:15888", playwright: "ws://127.0.0.1:59999/pw" } },
       }),
       { launcher, store },
     );
@@ -403,6 +427,7 @@ describe("API interceptor & decorateBidiResponse (T12-T16, T19, T22)", () => {
     expect(ruyiStartJson.data.debug_port).toBe("15888");
     expect(ruyiStartJson.data.webSocketUrl).toBe("ws://127.0.0.1:15888/session");
     expect(ruyiStartJson.data.ws.puppeteer).toBe("ws://127.0.0.1:15888/session");
+    expect(ruyiStartJson.data.ws.playwright).toBeUndefined();
 
     // Starting/Inactive without engine -> not decorated even if registry has port
     const inactive = await decorateBidiResponse(
@@ -419,5 +444,187 @@ describe("API interceptor & decorateBidiResponse (T12-T16, T19, T22)", () => {
       { launcher, store },
     );
     expect((await cr.json()).data.webSocketUrl).toBeUndefined();
+  });
+});
+
+function makeRealLauncherHarness() {
+  const receivedFirefoxArgs: string[][] = [];
+  const spawnedChromeArgs: string[][] = [];
+  const navigatedUrls: string[][] = [];
+  const reservation = {
+    endpoint: "http://127.0.0.1:1",
+    token: "a".repeat(64),
+    generation: "11111111-1111-4111-8111-111111111111",
+  };
+  let ffBrowserAlive = false;
+  let ffOwnerAlive = false;
+  let chromePid = 5100;
+  const aliveChromePids = new Set<number>();
+  const aliveChromePorts = new Set<number>();
+  const chromePidByPort = new Map<number, number>();
+
+  const launcher = new Launcher({
+    store,
+    dataRoot: root,
+    binaryPath: "/fake/cloakbrowser",
+    chromiumRuntimeRoot: join(root, "runtimes"),
+    firefoxBinaryPath: "/fake/firefox.exe",
+    unsafeDisableIdentityGates: true,
+    portProbe: () => true,
+    ensureFirefoxFontPack: async (packRoot, pack) => join(packRoot, "firefox-fonts", pack.os, "fonts"),
+    captureFingerprint: async () => null,
+    ensureCookies: async () => ({ injected: false }),
+    addNativeSessionCookies: async () => ({ injected: false }),
+    ensureSearchProvider: async () => ({ status: "already-default", engine: "DuckDuckGo" }),
+    applySession: async () => {},
+    navigate: async (_ws, urls) => {
+      navigatedUrls.push([...urls]);
+    },
+    log: () => {},
+    spawn: (_bin, args) => {
+      spawnedChromeArgs.push(args);
+      const pid = chromePid++;
+      const port = Number(args.find((a) => a.startsWith("--remote-debugging-port="))!.split("=")[1]);
+      aliveChromePids.add(pid);
+      aliveChromePorts.add(port);
+      chromePidByPort.set(port, pid);
+      return { pid, kill: () => aliveChromePids.delete(pid) };
+    },
+    fetch: async (url) => {
+      const port = Number(url.match(/:(\d+)\//)?.[1] ?? "0");
+      return {
+        ok: aliveChromePorts.has(port),
+        json: async () => ({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/abc` }),
+      } as Response;
+    },
+    readProcessSnapshot: async (): Promise<HostProcessSnapshot> => ({
+      incomplete: false,
+      records: [
+        ...(ffBrowserAlive
+          ? [{ pid: 202, parentPid: 201, processGroupId: 201, startTime: "202", executablePath: "/fake/firefox.exe", argv: ["/fake/firefox.exe", "-profile", join(root, "real-ff"), "-juggler-pipe"] }]
+          : []),
+        ...(ffOwnerAlive
+          ? [{ pid: 201, parentPid: 1, processGroupId: 201, startTime: "201", executablePath: "node", argv: ["node", "firefox-worker.mjs", `--aliasmode-firefox-owner=${reservation.generation}`] }]
+          : []),
+      ],
+    }),
+    findOwnedBrowserPids: async ({ debugPort }) => {
+      const pid = chromePidByPort.get(debugPort);
+      return pid !== undefined && aliveChromePids.has(pid) ? [pid] : [];
+    },
+    findProfileDirHolderPids: async () => [],
+    isPidAlive: (pid) => (pid === 201 ? ffOwnerAlive : pid === 202 ? ffBrowserAlive : aliveChromePids.has(pid)),
+    killPid: async (pid) => {
+      if (pid === 201) ffOwnerAlive = false;
+      if (pid === 202) ffBrowserAlive = false;
+      aliveChromePids.delete(pid);
+      for (const [port, ownerPid] of chromePidByPort) {
+        if (ownerPid === pid) aliveChromePorts.delete(port);
+      }
+    },
+    browserClose: async (ws) => {
+      const port = Number(String(ws).match(/:(\d+)\//)?.[1] ?? "0");
+      const pid = chromePidByPort.get(port);
+      if (pid !== undefined) aliveChromePids.delete(pid);
+      aliveChromePorts.delete(port);
+      return true;
+    },
+    cdpReadyTimeoutMs: 1000,
+    firefoxRuntime: {
+      reserve: async () => reservation,
+      start: async (input, hooks) => {
+        receivedFirefoxArgs.push([...(input.args ?? [])]);
+        ffOwnerAlive = true;
+        await hooks?.onSpawn?.({ ...reservation, pid: 201, browserPid: 0 });
+        ffBrowserAlive = true;
+        const ready = { ...reservation, pid: 201, browserPid: 202 };
+        await hooks?.onReady?.(ready);
+        return ready;
+      },
+      call: async (_owner, op) => {
+        if (!ffOwnerAlive || !ffBrowserAlive) throw new Error("owner is unavailable");
+        if (op !== "status") return null as any;
+        return {
+          ...reservation,
+          pid: 201,
+          browserPid: 202,
+          profileId: "real-ff",
+          directory: join(root, "real-ff"),
+          executablePath: "/fake/firefox.exe",
+          hasPages: true,
+          pageTargets: [{ id: "1", url: "https://example.com/" }],
+        } as any;
+      },
+      close: async () => {
+        ffBrowserAlive = false;
+        ffOwnerAlive = false;
+      },
+    },
+  });
+
+  return {
+    wrapped: wrapLauncherWithRuyipage(launcher),
+    receivedFirefoxArgs,
+    spawnedChromeArgs,
+    navigatedUrls,
+  };
+}
+
+describe("Real Launcher + handleRequest integration (T9, T10, T20)", () => {
+  test("real Launcher: strips valid caller debug-port for Firefox & Chromium, keeps URLs/flags, and rejects out-of-range debug-port", async () => {
+    makeFirefoxProfile("real-ff");
+    makeChromiumProfile("real-cr");
+    const { wrapped, receivedFirefoxArgs, spawnedChromeArgs, navigatedUrls } = makeRealLauncherHarness();
+
+    // Firefox: caller --remote-debugging-port=15999 stripped before upstream validation; startup URL kept
+    await wrapped.start("real-ff", ["--remote-debugging-port=15999", "https://example.com/"]);
+    expect(receivedFirefoxArgs[0]).toEqual(["--remote-debugging-port=15000"]);
+    expect(navigatedUrls[0]).toEqual(["https://example.com/"]);
+
+    // Out-of-range port is NOT stripped -> upstream rejects safely
+    await expect(wrapped.start("real-cr", ["--remote-debugging-port=99999"])).rejects.toThrow(/browser_launch\/preflight\/unexpected/);
+
+    // Chromium: valid caller --remote-debugging-port=9222 stripped; launcher port 9333 + --no-first-run preserved
+    await wrapped.start("real-cr", ["--remote-debugging-port=9222", "--no-first-run"]);
+    const portFlags = spawnedChromeArgs[0]!.filter((a) => a.startsWith("--remote-debugging-port="));
+    expect(portFlags).toEqual(["--remote-debugging-port=9333"]);
+    expect(spawnedChromeArgs[0]).toContain("--no-first-run");
+
+    await wrapped.stop("real-ff");
+    await wrapped.stop("real-cr");
+  });
+
+  test("T20: real handleRequest + createRuyipageInterceptor returns AdsPower BiDi shape after core revert", async () => {
+    makeFirefoxProfile("real-ff");
+    const { wrapped } = makeRealLauncherHarness();
+    const interceptor = createRuyipageInterceptor({ store, launcher: wrapped });
+
+    const startReq = new Request(
+      `http://127.0.0.1:50400/api/v1/browser/start?user_id=real-ff&launch_args=${encodeURIComponent(JSON.stringify(["--remote-debugging-port=15999"]))}`,
+    );
+    const startRes = await interceptor(startReq, () => handleRequest(startReq, wrapped, store));
+    const startBody = await startRes.json();
+    expect(startBody.code).toBe(0);
+    expect(startBody.data).toMatchObject({
+      engine: "firefox",
+      debug_port: "15000",
+      webSocketUrl: "ws://127.0.0.1:15000/session",
+      ws: { puppeteer: "ws://127.0.0.1:15000/session" },
+    });
+
+    const activeReq = new Request("http://127.0.0.1:50400/api/v1/browser/active?user_id=real-ff");
+    const activeRes = await interceptor(activeReq, () => handleRequest(activeReq, wrapped, store));
+    const activeBody = await activeRes.json();
+    expect(activeBody.code).toBe(0);
+    expect(activeBody.data).toMatchObject({
+      status: "Active",
+      lifecycle: "running",
+      engine: "firefox",
+      debug_port: "15000",
+      webSocketUrl: "ws://127.0.0.1:15000/session",
+      ws: { puppeteer: "ws://127.0.0.1:15000/session" },
+    });
+
+    await wrapped.stop("real-ff");
   });
 });

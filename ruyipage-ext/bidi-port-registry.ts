@@ -12,10 +12,15 @@ export interface BidiPortRange {
 export const DEFAULT_BIDI_PORT_RANGE: BidiPortRange = { start: 15000, end: 19999 };
 export const BIDI_PORT_REGISTRY_FILE = "ruyipage-ext-bidi-ports.json";
 
-const CALLER_DEBUG_PORT_ARG_RE = /^--remote-debugging-port=\d{2,5}$/;
+const CALLER_DEBUG_PORT_ARG_RE = /^--remote-debugging-port=(\d{2,5})$/;
 
 function isValidPort(port: unknown): port is number {
   return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function isCallerDebugPortArg(arg: string): boolean {
+  const match = CALLER_DEBUG_PORT_ARG_RE.exec(arg);
+  return !!match && isValidPort(Number(match[1]));
 }
 
 interface RegistryFilePayload {
@@ -155,7 +160,7 @@ export function resolveBidiPortRange(launcher: unknown, fallback?: BidiPortRange
 
 export function stripCallerDebugPortArgs(args: string[] | undefined): string[] | undefined {
   if (args === undefined) return undefined;
-  return args.filter((arg) => !CALLER_DEBUG_PORT_ARG_RE.test(arg));
+  return args.filter((arg) => !isCallerDebugPortArg(arg));
 }
 
 export function bidiWsUrl(port: number): string {

@@ -226,17 +226,9 @@ describe("migrateLegacyBidiPorts (T6)", () => {
   test("T6: returns 0 without throwing when bidi_port column does not exist", () => {
     const dir = makeTempDir();
     const store = new ProfileStore(":memory:");
-    // Ensure column doesn't exist by mocking db.query if running before Phase 4
-    const fakeStore = {
-      db: {
-        query() {
-          throw new Error("no such column: bidi_port");
-        },
-      },
-      listProfiles: () => [],
-    } as unknown as ProfileStore;
     const reg = new BidiPortRegistry(join(dir, BIDI_PORT_REGISTRY_FILE));
-    expect(migrateLegacyBidiPorts(fakeStore, reg)).toBe(0);
+    expect(migrateLegacyBidiPorts(store, reg)).toBe(0);
+    expect(existsSync(join(dir, BIDI_PORT_REGISTRY_FILE))).toBe(false);
     store.close();
   });
 });
@@ -248,6 +240,8 @@ describe("helpers: stripCallerDebugPortArgs, resolveBidiPortRange, bidiWsUrl, bi
       "--no-first-run",
       "--remote-debugging-port=9222",
       "--remote-debugging-port=15001",
+      "--remote-debugging-port=99999",
+      "--remote-debugging-port=00",
       "--remote-debugging-port",
       "9223",
       "https://example.com",
@@ -255,12 +249,14 @@ describe("helpers: stripCallerDebugPortArgs, resolveBidiPortRange, bidiWsUrl, bi
     const out = stripCallerDebugPortArgs(input);
     expect(out).toEqual([
       "--no-first-run",
+      "--remote-debugging-port=99999",
+      "--remote-debugging-port=00",
       "--remote-debugging-port",
       "9223",
       "https://example.com",
     ]);
     // Input array is not mutated
-    expect(input).toHaveLength(6);
+    expect(input).toHaveLength(8);
   });
 
   test("resolveBidiPortRange prioritizes fallback, then launcher.bidiPortRange, then default", () => {
