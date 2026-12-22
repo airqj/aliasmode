@@ -12,6 +12,10 @@ export {
   writeMetaAtomic,
   writeFileAtomic,
   disableStaleGeolocation,
+  parseFpfile,
+  serializeFpfile,
+  normalizeFpfile,
+  type FpfileEntry,
   type RuyipageEmulationConfig,
   type RuyipageSidecarMeta,
 } from "./meta-store.ts";

@@ -2,8 +2,9 @@
  * RuyiPage sidecar files: `fpfile.txt` (opaque black box) and `ruyipage-meta.json`.
  *
  * The only predicate for a RuyiPage profile is the presence of `fpfile.txt` in
- * the profile directory. Nothing here parses the fpfile except the single-line
- * geolocation kill switch, so future kernel keys keep flowing through untouched.
+ * the profile directory. Editing the fpfile parses it into ordered `key:value`
+ * entries and only touches the geolocation keys, so future kernel keys keep
+ * flowing through untouched.
  */
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -74,8 +75,50 @@ export function writeMetaAtomic(userDataDir: string, meta: RuyipageSidecarMeta):
   writeFileAtomic(join(userDataDir, META), `${JSON.stringify(meta, null, 2)}\n`);
 }
 
-const GEOLOCATION_ENABLED_LINE = /^\s*geolocation\.enabled\s*:\s*"?true"?\s*$/gm;
-const GEOLOCATION_DETAIL_LINE = /^\s*(?:geolocation\.(?:latitude|longitude|accuracy|altitude|altitudeAccuracy|heading|speed)|latitude|longitude)\s*:.*$/gm;
+export type FpfileEntry = { key: string; value: string } | { raw: string };
+
+const STALE_GEOLOCATION_KEYS = new Set([
+  "geolocation.latitude",
+  "geolocation.longitude",
+  "geolocation.accuracy",
+  "geolocation.altitude",
+  "geolocation.altitudeAccuracy",
+  "geolocation.heading",
+  "geolocation.speed",
+  "latitude",
+  "longitude",
+]);
+
+/**
+ * Parse `key:value` lines into ordered entries. Values may contain `:` (URLs,
+ * passwords, user agents), so the split happens on the first colon only. CRLF
+ * and lone CR line endings are normalized; blank lines are dropped. Anything
+ * without a key is kept verbatim as `raw` so unknown content round-trips.
+ */
+export function parseFpfile(text: string): FpfileEntry[] {
+  const entries: FpfileEntry[] = [];
+  for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
+    if (!line.trim()) continue;
+    const colon = line.indexOf(":");
+    if (colon <= 0) {
+      entries.push({ raw: line });
+      continue;
+    }
+    entries.push({ key: line.slice(0, colon).trim(), value: line.slice(colon + 1) });
+  }
+  return entries;
+}
+
+/** Serialize entries the way the kernel writer does: UTF-8, LF only, trailing LF. */
+export function serializeFpfile(entries: FpfileEntry[]): string {
+  if (entries.length === 0) return "";
+  return entries.map((entry) => ("key" in entry ? `${entry.key}:${entry.value}` : entry.raw)).join("\n") + "\n";
+}
+
+/** Normalize line endings without altering any key or value. */
+export function normalizeFpfile(text: string): string {
+  return serializeFpfile(parseFpfile(text));
+}
 
 /**
  * When the proxy changed, any geolocation resolved for the old exit IP is now
@@ -94,20 +137,24 @@ export function disableStaleGeolocation(
   const fpfilePath = join(userDataDir, FPFILE);
   if (existsSync(fpfilePath)) {
     const original = readFileSync(fpfilePath, "utf8");
-    const hadEnabledKey = /^\s*geolocation\.enabled\s*:/m.test(original);
-    let matches = 0;
-    let updated = original.replace(GEOLOCATION_ENABLED_LINE, () => {
-      matches++;
-      return "geolocation.enabled:false";
-    });
-    if (hadEnabledKey && matches === 0) {
-      console.warn(`[ruyipage-ext] fpfile has geolocation.enabled but not an enabled:true line: ${fpfilePath}`);
-      // The key is already false/absent; make sure the explicit switch exists.
-      if (!/^\s*geolocation\.enabled\s*:/m.test(updated)) {
-        updated = `${updated.replace(/\n*$/, "\n")}geolocation.enabled:false\n`;
+    const kept: FpfileEntry[] = [];
+    let sawEnabled = false;
+    for (const entry of parseFpfile(original)) {
+      if ("key" in entry) {
+        if (entry.key === "geolocation.enabled") {
+          // 重复行去重为一行，与 Python dict 解析语义一致。
+          if (!sawEnabled) {
+            sawEnabled = true;
+            kept.push({ key: "geolocation.enabled", value: "false" });
+          }
+          continue;
+        }
+        if (STALE_GEOLOCATION_KEYS.has(entry.key)) continue;
       }
+      kept.push(entry);
     }
-    const cleaned = updated.replace(GEOLOCATION_DETAIL_LINE, "");
+    if (!sawEnabled) kept.push({ key: "geolocation.enabled", value: "false" });
+    const cleaned = serializeFpfile(kept);
     if (cleaned !== original) writeFileAtomic(fpfilePath, cleaned);
   }
   return next;

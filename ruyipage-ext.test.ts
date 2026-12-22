@@ -20,7 +20,10 @@ import {
   effectiveRuyipageProxy,
   isRuyipageDir,
   mergeUserJs,
+  normalizeFpfile,
+  parseFpfile,
   readMeta,
+  serializeFpfile,
   wrapLauncherWithRuyipage,
   writeMetaAtomic,
   type RuyipageEmulationConfig,
@@ -162,6 +165,122 @@ test("disableStaleGeolocation patches only the geolocation lines and meta", () =
   expect(text).not.toMatch(/^latitude:/m);
   expect(text).toContain("navigator.userAgent:Mozilla/5.0 Firefox/161.0\n");
   expect(text).toContain("screen.width:1920\n");
+});
+
+test("disableStaleGeolocation tolerates CRLF fpfile without gluing lines", () => {
+  const dir = ruyiDir("geo-crlf", { "geolocation.enabled": true, "geolocation.latitude": 31.2 });
+  const lines = [
+    "webrtc.ice_proxy_only:true",
+    "timezone:Asia/Shanghai",
+    "language:zh-CN,zh,en",
+    "geolocation.enabled:true",
+    "geolocation.latitude:31.2",
+    "geolocation.longitude:121.4",
+    "geolocation.accuracy:15000",
+    "geolocation.timestamp:now",
+    "geolocation.permission:prompt",
+    "screen.width:1920",
+  ];
+  writeFileSync(join(dir, FPFILE), `${lines.join("\r\n")}\r\n`, "utf8");
+  disableStaleGeolocation(dir, readMeta(dir)!);
+  const text = readFileSync(join(dir, FPFILE), "utf8");
+  expect(text).not.toContain("\r");
+  expect(text).toContain("language:zh-CN,zh,en\ngeolocation.enabled:false\n");
+  expect(text).not.toMatch(/geolocation\.(?:latitude|longitude|accuracy):/);
+  expect(text).toContain("geolocation.timestamp:now\n");
+  expect(text).toContain("screen.width:1920\n");
+  expect(text).not.toMatch(/\n\n/);
+});
+
+test("disableStaleGeolocation repairs an already mangled CRLF fpfile", () => {
+  const dir = ruyiDir("geo-mangled", { "geolocation.enabled": false });
+  const mangled = [
+    "webrtc.ice_proxy_only:true\r",
+    "timezone:Asia/Shanghai\r",
+    "language:zh-CN,zh,en\rgeolocation.enabled:false\n" +
+      "\r\r\r\r\r\r\r\n" +
+      "geolocation.timestamp:now\r",
+    "geolocation.permission:prompt\r",
+    "screen.width:1920",
+  ].join("\n") + "\n";
+  writeFileSync(join(dir, FPFILE), mangled, "utf8");
+  disableStaleGeolocation(dir, readMeta(dir)!);
+  const text = readFileSync(join(dir, FPFILE), "utf8");
+  expect(text).toBe([
+    "webrtc.ice_proxy_only:true",
+    "timezone:Asia/Shanghai",
+    "language:zh-CN,zh,en",
+    "geolocation.enabled:false",
+    "geolocation.timestamp:now",
+    "geolocation.permission:prompt",
+    "screen.width:1920",
+  ].join("\n") + "\n");
+});
+
+test("fpfile parse/serialize keeps colons in values, order, and unknown lines", () => {
+  const entries = parseFpfile(
+    [
+      "timezone:Asia/Shanghai",
+      "useragent:Mozilla/5.0 (Windows; x:y) Firefox/161.0",
+      "geolocation.enabled : true",
+      "geolocation.latitude:31.2",
+      "# stray line without colon",
+      "geolocation.enabled:true",
+      "",
+    ].join("\r\n"),
+  );
+  expect(entries).toEqual([
+    { key: "timezone", value: "Asia/Shanghai" },
+    { key: "useragent", value: "Mozilla/5.0 (Windows; x:y) Firefox/161.0" },
+    { key: "geolocation.enabled", value: " true" },
+    { key: "geolocation.latitude", value: "31.2" },
+    { raw: "# stray line without colon" },
+    { key: "geolocation.enabled", value: "true" },
+  ]);
+  const text = serializeFpfile(entries);
+  expect(text).toBe(
+    [
+      "timezone:Asia/Shanghai",
+      "useragent:Mozilla/5.0 (Windows; x:y) Firefox/161.0",
+      "geolocation.enabled: true",
+      "geolocation.latitude:31.2",
+      "# stray line without colon",
+      "geolocation.enabled:true",
+    ].join("\n") + "\n",
+  );
+  expect(normalizeFpfile("a:1\r\nb:2\rc:3\n\n")).toBe("a:1\nb:2\nc:3\n");
+});
+
+test("disableStaleGeolocation inserts the kill switch when the key is absent", () => {
+  const dir = ruyiDir("geo-absent", { "geolocation.enabled": true });
+  writeFileSync(
+    join(dir, FPFILE),
+    "timezone:Asia/Shanghai\r\nlanguage:zh-CN,zh,en\r\nuseragent:Mozilla/5.0 (x:y)\r\n",
+    "utf8",
+  );
+  disableStaleGeolocation(dir, readMeta(dir)!);
+  expect(readFileSync(join(dir, FPFILE), "utf8")).toBe(
+    [
+      "timezone:Asia/Shanghai",
+      "language:zh-CN,zh,en",
+      "useragent:Mozilla/5.0 (x:y)",
+      "geolocation.enabled:false",
+    ].join("\n") + "\n",
+  );
+});
+
+test("parseFpfile ignores whitespace-only lines and disableStaleGeolocation dedupes enabled switch", () => {
+  expect(normalizeFpfile("a:1\n   \t \nb:2\n")).toBe("a:1\nb:2\n");
+  const dir = ruyiDir("geo-dupe", { "geolocation.enabled": true });
+  writeFileSync(
+    join(dir, FPFILE),
+    "timezone:Asia/Shanghai\ngeolocation.enabled:true\ngeolocation.latitude:31.2\ngeolocation.enabled:true\n",
+    "utf8",
+  );
+  disableStaleGeolocation(dir, readMeta(dir)!);
+  expect(readFileSync(join(dir, FPFILE), "utf8")).toBe(
+    "timezone:Asia/Shanghai\ngeolocation.enabled:false\n",
+  );
 });
 
 function fakeLauncher(origCalls: string[] = []): Launcher {
@@ -1007,4 +1126,49 @@ test("api-interceptor handles ruyipage /browser/cookies, /browser/stop, and drop
   expect(stopRes.status).toBe(200);
   expect(sawOwnerInNext).toBeUndefined();
   expect(stopOwnerCount).toBe(2);
+});
+
+const REAL_MANGLED_FPFILE = readFileSync(
+  join(import.meta.dir, "ruyipage-ext", "testdata", "fpfile-majun003-mangled.bin"),
+  "utf8",
+);
+
+test("real 靳总-马-003 fpfile normalizes losslessly", () => {
+  expect(REAL_MANGLED_FPFILE.includes("\r")).toBe(true);
+  expect(REAL_MANGLED_FPFILE).toContain("language:zh-CN,zh,en\rgeolocation.enabled:false");
+  const healed = normalizeFpfile(REAL_MANGLED_FPFILE);
+  expect(healed.includes("\r")).toBe(false);
+  expect(healed).toContain("\nlanguage:zh-CN,zh,en\ngeolocation.enabled:false\n");
+  const lines = healed.split("\n").filter(Boolean);
+  expect(lines.length).toBe(75);
+  const keyOf = (line: string) => line.slice(0, line.indexOf(":"));
+  const beforeKeys = REAL_MANGLED_FPFILE.replace(/\r\n?/g, "\n")
+    .split("\n")
+    .filter(Boolean)
+    .map(keyOf);
+  expect(lines.map(keyOf)).toEqual(beforeKeys);
+  expect(new Set(lines.map(keyOf)).size).toBe(lines.length);
+  expect(healed).toContain("geolocation.enabled:false\n");
+  expect(healed).not.toMatch(/geolocation\.(?:latitude|longitude):/);
+});
+
+test("disableStaleGeolocation repairs the real 靳总-马-003 fpfile", () => {
+  const dir = ruyiDir("geo-majun003", { "geolocation.enabled": false });
+  writeFileSync(join(dir, FPFILE), REAL_MANGLED_FPFILE, "utf8");
+  disableStaleGeolocation(dir, readMeta(dir)!);
+  const text = readFileSync(join(dir, FPFILE), "utf8");
+  expect(text).toBe(normalizeFpfile(REAL_MANGLED_FPFILE));
+});
+
+test("startRuyipage self-heals the real mangled fpfile even when the proxy key matches", async () => {
+  seedProfile("ruyi-heal");
+  const dir = ruyiDir("ruyi-heal", undefined, REAL_MANGLED_FPFILE);
+  const { hooks: h } = hooks({ spawnFirefox: () => ({ pid: 4322 }) });
+  const launcher = wrapLauncherWithRuyipage(fakeLauncher(), h);
+  await launcher.start("ruyi-heal");
+  const healed = readFileSync(join(dir, FPFILE), "utf8");
+  expect(healed).toBe(normalizeFpfile(REAL_MANGLED_FPFILE));
+  expect(healed.includes("\r")).toBe(false);
+  expect(healed).toContain("language:zh-CN,zh,en\ngeolocation.enabled:false\n");
+  await launcher.stop("ruyi-heal");
 });

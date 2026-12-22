@@ -5,7 +5,7 @@
  * other profile (Chromium, upstream Firefox with `firefoxOwner`) falls through
  * to the original methods unchanged, so upstream needs zero edits.
  */
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Launcher, LaunchGeneration, LaunchStartOptions, LaunchStartResult } from "../launcher.ts";
@@ -29,7 +29,9 @@ import {
   FPFILE,
   disableStaleGeolocation,
   isRuyipageDir,
+  normalizeFpfile,
   readMeta,
+  writeFileAtomic,
   writeMetaAtomic,
 } from "./meta-store.ts";
 import {
@@ -233,11 +235,20 @@ export function wrapLauncherWithRuyipage(
     if (port !== prevPort) registry.set(id, port);
 
     // Proxy changes invalidate any geolocation resolved for the previous exit.
+    // disableStaleGeolocation 自身会做 parse→modify→serialize 并写回，因此这里
+    // 只在没有触发该分支时单独做一次“旧文件自愈”，避免同一文件重复原子写。
+    const fpfilePath = join(dir, FPFILE);
     const proxyKey = proxyIdentityKey(profile.proxy);
     let meta = readMeta(dir);
     if (meta && meta.lastProxyKey !== proxyKey) {
       meta = disableStaleGeolocation(dir, { ...meta, lastProxyKey: proxyKey });
       writeMetaAtomic(dir, meta);
+    } else {
+      // 旧版本的行正则改写可能已把 fpfile 写坏（CRLF 行粘连 / 多余空行）；
+      // 每次启动前做一次无损解析→序列化自愈。
+      const rawFpfile = readFileSync(fpfilePath, "utf8");
+      const healedFpfile = normalizeFpfile(rawFpfile);
+      if (healedFpfile !== rawFpfile) writeFileAtomic(fpfilePath, healedFpfile);
     }
 
     let relay: ProxyRelay | null = null;

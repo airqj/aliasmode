@@ -216,16 +216,29 @@ with tempfile.TemporaryDirectory(prefix="aliasmode-ruyipage-") as tmp:
     )
     raw_content = fpfile.read_text(encoding="utf-8", errors="replace")
 
-# 剥离离线占位 (0.0, 0.0) 地理坐标行，只保留 geolocation.enabled:false 与 permission
-DROP_PLACEHOLDER_GEO_RE = re.compile(
-    r"^\s*geolocation\.(?:latitude|longitude|accuracy|altitude|altitudeAccuracy|heading|speed|timestamp)\s*:.*$",
-    re.MULTILINE,
-)
-content_lines = [
-    line for line in raw_content.splitlines()
-    if not DROP_PLACEHOLDER_GEO_RE.match(line)
-]
-content = "\n".join(content_lines) + "\n"
+# 解析为字典后剔除离线占位 (0.0, 0.0) 地理坐标键，再统一按 LF 重新序列化
+DROP_GEO_KEYS = {
+    "geolocation.latitude",
+    "geolocation.longitude",
+    "geolocation.accuracy",
+    "geolocation.altitude",
+    "geolocation.altitudeAccuracy",
+    "geolocation.heading",
+    "geolocation.speed",
+    "geolocation.timestamp",
+}
+entries = {}
+for raw_line in raw_content.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    line = raw_line.strip()
+    if not line or line.startswith("#") or line.startswith("//"):
+        continue
+    key, sep, value = line.partition(":")
+    if not sep:
+        continue
+    key = key.strip()
+    if key and key not in DROP_GEO_KEYS:
+        entries[key] = value.strip()
+content = "".join(f"{key}:{value}\n" for key, value in entries.items())
 
 width, height = spec.get("screen") or [1920, 1080]
 emulation = {

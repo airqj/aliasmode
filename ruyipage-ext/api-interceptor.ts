@@ -25,6 +25,7 @@ import { getOrCreateOwnerLeaseManager, type RuyipageOwnerLeaseManager } from "./
 import {
   FPFILE,
   disableStaleGeolocation,
+  normalizeFpfile,
   isRuyipageDir,
   readMeta,
   writeFileAtomic,
@@ -439,7 +440,7 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       let generatedEmulation: RuyipageEmulationConfig;
       const providedFpfile = typeof body.fpfile_content === "string" ? body.fpfile_content : "";
       if (providedFpfile.trim()) {
-        fpfileContent = providedFpfile;
+        fpfileContent = normalizeFpfile(providedFpfile);
         generatedEmulation = {
           screen_width: profile.screenWidth,
           screen_height: profile.screenHeight,
@@ -463,7 +464,7 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
           timezone: profile.timezone || undefined,
           locale: profile.locale || undefined,
         });
-        fpfileContent = generated.fpfileContent;
+        fpfileContent = normalizeFpfile(generated.fpfileContent);
         generatedEmulation = generated.emulation;
       }
       writeFileAtomic(join(profileDir, FPFILE), fpfileContent);
