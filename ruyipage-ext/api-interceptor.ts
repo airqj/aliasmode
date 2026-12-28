@@ -56,6 +56,8 @@ import {
   type RuyipageForwardEndpoint,
   type RuyipageForwardTarget,
 } from "./port-forwarder.ts";
+import { createRuyipageFpService, validateWriteCsrf } from "./fp-service.ts";
+import { renderRuyipageFpPage } from "./fp-ui.ts";
 
 type GeoipFetch = (url: string, init: RequestInit) => Promise<{ json(): Promise<any> }>;
 
@@ -200,8 +202,8 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function fail(msg: string): Response {
-  return Response.json({ code: -1, msg, data: {} });
+function fail(msg: string, status = 200): Response {
+  return Response.json({ code: -1, msg, data: {} }, { status });
 }
 
 function ok(data: unknown): Response {
@@ -337,8 +339,16 @@ function existingProfileCheck(store: ProfileStore): (id: string) => boolean {
 
 export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
   const creatingIds = new Set<string>();
+  const mutatingIds = new Set<string>();
   const generateFpfile = deps.generateFpfile ?? generateRuyipageFpfileViaPython;
   const resolveBinary = deps.resolveBinary ?? (() => resolveRuyipageFirefoxBinary());
+  const fpService = createRuyipageFpService({
+    store: deps.store,
+    launcher: deps.launcher,
+    mutatingIds,
+    generateFpfile,
+    resolveBinary,
+  });
   const resolveTarget =
     deps.resolveForwardTarget ?? ((req: Request) => resolveRuyipageForwardTarget(new URL(req.url).hostname));
   const ensureForward =
@@ -497,56 +507,66 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
   }
 
   async function handleUpdate(req: Request, next: () => Promise<Response>): Promise<Response> {
-    // AdsPower's update body must be inspected only after the original handler succeeds;
-    // cloning BEFORE next() keeps the body readable from the clone.
-    const reqClone = req.clone();
-    const res = await next();
-    if (!res.ok) return res;
-    let payload: any;
-    try {
-      payload = await res.clone().json();
-    } catch {
-      return res;
-    }
-    if (!payload || payload.code !== 0) return res;
-
-    let body: any = null;
-    try {
-      body = await reqClone.json();
-    } catch {
-      return res;
-    }
+    // Inspect user_id before next() so updates serialize with fingerprint edits
+    // and regeneration via the shared mutatingIds lock.
+    const body = await req.clone().json().catch(() => null);
     const id = typeof body?.user_id === "string" ? body.user_id : "";
-    if (!id) return res;
-    try {
-      const profile = deps.store.getProfile(id);
-      const dir = dirOf(id);
-      if (!profile || !isRuyipageDir(dir)) return res;
-
-      let meta = fallbackMetaFromProfile(profile, dir);
-      const proxyKey = proxyIdentityKey(profile.proxy);
-      if (meta.lastProxyKey !== proxyKey) {
-        meta = disableStaleGeolocation(dir, { ...meta, lastProxyKey: proxyKey });
-      }
-
-      const fpCfg = isObject(body.fingerprint_config) ? body.fingerprint_config : {};
-      const emuIn = coerceEmulation(body.ruyipage_emulation);
-      const timezone = nonEmptyString(fpCfg.timezone) ?? nonEmptyString(emuIn.timezone) ?? profile.timezone;
-      const language = nonEmptyString(fpCfg.language) ?? nonEmptyString(fpCfg.locale) ?? nonEmptyString(emuIn.language) ?? profile.locale;
-      meta.emulation = sanitizeGeolocation({
-        ...meta.emulation,
-        ...emuIn,
-        screen_width: profile.screenWidth,
-        screen_height: profile.screenHeight,
-        ...(timezone ? { timezone } : {}),
-        ...(language ? { language, language_primary: language } : {}),
-      });
-      writeMetaAtomic(dir, meta);
-      syncRuyipageUserJs(dir, needsRuyiRelay(profile.proxy) ? null : profile.proxy);
-    } catch (error) {
-      console.warn(`[ruyipage-ext] update refresh failed for ${id}: ${errorMessage(error)}`);
+    if (id && mutatingIds.has(id)) {
+      return fail(`profile mutation already in progress: ${id}`);
     }
-    return res;
+    let lockId = "";
+    if (id) {
+      try {
+        if (isRuyipageDir(dirOf(id))) lockId = id;
+      } catch {
+        // Leave invalid user_id handling to next()
+      }
+    }
+    if (lockId) mutatingIds.add(lockId);
+    try {
+      const res = await next();
+      if (!res.ok) return res;
+      let payload: any;
+      try {
+        payload = await res.clone().json();
+      } catch {
+        return res;
+      }
+      if (!payload || payload.code !== 0) return res;
+      if (!id || !isObject(body)) return res;
+
+      try {
+        const profile = deps.store.getProfile(id);
+        const dir = dirOf(id);
+        if (!profile || !isRuyipageDir(dir)) return res;
+
+        let meta = fallbackMetaFromProfile(profile, dir);
+        const proxyKey = proxyIdentityKey(profile.proxy);
+        if (meta.lastProxyKey !== proxyKey) {
+          meta = disableStaleGeolocation(dir, { ...meta, lastProxyKey: proxyKey });
+        }
+
+        const fpCfg = isObject(body.fingerprint_config) ? body.fingerprint_config : {};
+        const emuIn = coerceEmulation(body.ruyipage_emulation);
+        const timezone = nonEmptyString(fpCfg.timezone) ?? nonEmptyString(emuIn.timezone) ?? profile.timezone;
+        const language = nonEmptyString(fpCfg.language) ?? nonEmptyString(fpCfg.locale) ?? nonEmptyString(emuIn.language) ?? profile.locale;
+        meta.emulation = sanitizeGeolocation({
+          ...meta.emulation,
+          ...emuIn,
+          screen_width: profile.screenWidth,
+          screen_height: profile.screenHeight,
+          ...(timezone ? { timezone } : {}),
+          ...(language ? { language, language_primary: language } : {}),
+        });
+        writeMetaAtomic(dir, meta);
+        syncRuyipageUserJs(dir, needsRuyiRelay(profile.proxy) ? null : profile.proxy);
+      } catch (error) {
+        console.warn(`[ruyipage-ext] update refresh failed for ${id}: ${errorMessage(error)}`);
+      }
+      return res;
+    } finally {
+      if (lockId) mutatingIds.delete(lockId);
+    }
   }
 
   async function handleList(_req: Request, next: () => Promise<Response>): Promise<Response> {
@@ -765,6 +785,46 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
     next: () => Promise<Response>,
   ): Promise<Response> {
     const url = new URL(req.url);
+    if (deps.localCreate !== false) {
+      if (req.method === "GET" && url.pathname === "/ruyipage-fp") {
+        return new Response(renderRuyipageFpPage(), {
+          status: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/api/v1/ruyipage/profiles") {
+        try {
+          return ok(await fpService.listProfiles(url.searchParams.get("all") === "1"));
+        } catch (error) {
+          return fail(errorMessage(error));
+        }
+      }
+      if (req.method === "GET" && url.pathname === "/api/v1/ruyipage/fingerprint") {
+        try {
+          return ok(await fpService.getFingerprint(url.searchParams.get("user_id") ?? ""));
+        } catch (error) {
+          return fail(errorMessage(error));
+        }
+      }
+      if (req.method === "POST" && url.pathname === "/api/v1/ruyipage/fingerprint/regenerate") {
+        const csrfError = validateWriteCsrf(req);
+        if (csrfError) return fail(csrfError.msg, csrfError.status);
+        let body: unknown;
+        try {
+          body = await req.json();
+        } catch {
+          return fail("invalid JSON body");
+        }
+        try {
+          return ok(await fpService.regenerateFingerprint(body));
+        } catch (error) {
+          return fail(errorMessage(error));
+        }
+      }
+    }
     if (req.method === "POST" && url.pathname === "/api/v1/user/create") {
       return handleCreate(req, next);
     }

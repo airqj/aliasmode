@@ -7,15 +7,25 @@
 export {
   FPFILE,
   META,
+  FPFILE_INTERNAL_ONLY_KEYS,
+  FPFILE_DEPRECATED_KEYS,
+  FPFILE_BOOLEAN_KEYS,
+  CANVAS_NOISE_KEYS,
+  STALE_GEOLOCATION_KEYS,
   isRuyipageDir,
   readMeta,
   writeMetaAtomic,
   writeFileAtomic,
   disableStaleGeolocation,
   parseFpfile,
+  fpfileEntriesToMap,
+  normalizeFpfileBooleanValue,
+  validateFpfileEntries,
+  patchFpfileEntries,
   serializeFpfile,
   normalizeFpfile,
   type FpfileEntry,
+  type FpfileValidationResult,
   type RuyipageEmulationConfig,
   type RuyipageSidecarMeta,
 } from "./meta-store.ts";
@@ -91,6 +101,18 @@ export {
   type StartBidiFirefoxOwnerInput,
   type BidiFirefoxOwnerHandle,
 } from "./bidi-owner-runtime.ts";
+export {
+  createRuyipageFpService,
+  proxySummary,
+  validateWriteCsrf,
+  type RuyipageFpService,
+  type RuyipageFpServiceDeps,
+  type RuyipageProfileListItem,
+  type RuyipageFingerprintDetail,
+  type RuyipageRegenerateResult,
+  type CsrfCheckError,
+} from "./fp-service.ts";
+export { renderRuyipageFpPage } from "./fp-ui.ts";
 export {
   RuyipageBidiOccupiedError,
   RuyipageOwnerLeaseManager,

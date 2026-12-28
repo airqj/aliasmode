@@ -12,6 +12,36 @@ import { join } from "node:path";
 export const FPFILE = "fpfile.txt";
 export const META = "ruyipage-meta.json";
 
+export const FPFILE_INTERNAL_ONLY_KEYS: ReadonlySet<string> = new Set([
+  "screen_width",
+  "screen_height",
+  "language_primary",
+  "accept_language",
+  "latitude",
+  "longitude",
+  "_userdir",
+]);
+
+export const FPFILE_DEPRECATED_KEYS: ReadonlySet<string> = new Set(["webdriver"]);
+
+export const FPFILE_BOOLEAN_KEYS: ReadonlySet<string> = new Set([
+  "webrtc.ice_proxy_only",
+  "geolocation.enabled",
+  "canvas.preserveAlpha",
+  "canvas.preserveWhitePoint",
+  "canvas.pngMetadata",
+  "webgpu.enabled",
+  "proxy.rotate.enabled",
+]);
+
+export const CANVAS_NOISE_KEYS = [
+  "canvas.seed",
+  "canvas.strength",
+  "canvas.preserveAlpha",
+  "canvas.preserveWhitePoint",
+  "canvas.pngMetadata",
+] as const;
+
 export interface RuyipageEmulationConfig {
   screen_width: number;
   screen_height: number;
@@ -77,7 +107,7 @@ export function writeMetaAtomic(userDataDir: string, meta: RuyipageSidecarMeta):
 
 export type FpfileEntry = { key: string; value: string } | { raw: string };
 
-const STALE_GEOLOCATION_KEYS = new Set([
+export const STALE_GEOLOCATION_KEYS: ReadonlySet<string> = new Set([
   "geolocation.latitude",
   "geolocation.longitude",
   "geolocation.accuracy",
@@ -89,24 +119,254 @@ const STALE_GEOLOCATION_KEYS = new Set([
   "longitude",
 ]);
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
 /**
- * Parse `key:value` lines into ordered entries. Values may contain `:` (URLs,
+ * Parse `key:value` lines into ordered entries. Comment lines (`#` / `//`) are
+ * preserved verbatim before splitting on `:`, so `# note: manual` stays a raw
+ * comment instead of turning into a key. Values may contain `:` (URLs,
  * passwords, user agents), so the split happens on the first colon only. CRLF
- * and lone CR line endings are normalized; blank lines are dropped. Anything
- * without a key is kept verbatim as `raw` so unknown content round-trips.
+ * and lone CR line endings are normalized; blank lines are dropped.
  */
 export function parseFpfile(text: string): FpfileEntry[] {
   const entries: FpfileEntry[] = [];
   for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
-    if (!line.trim()) continue;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("#") || trimmed.startsWith("//")) {
+      entries.push({ raw: line });
+      continue;
+    }
     const colon = line.indexOf(":");
     if (colon <= 0) {
       entries.push({ raw: line });
       continue;
     }
-    entries.push({ key: line.slice(0, colon).trim(), value: line.slice(colon + 1) });
+    const key = line.slice(0, colon).trim();
+    if (!key) {
+      entries.push({ raw: line });
+      continue;
+    }
+    entries.push({ key, value: line.slice(colon + 1) });
   }
   return entries;
+}
+
+/** Flatten ordered entries to a key-value map (last duplicate key wins, matching kernel semantics). */
+export function fpfileEntriesToMap(entries: FpfileEntry[]): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const entry of entries) {
+    if ("key" in entry) map[entry.key] = entry.value;
+  }
+  return map;
+}
+
+export function normalizeFpfileBooleanValue(value: string, key = "boolean"): "true" | "false" {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1") return "true";
+  if (normalized === "false" || normalized === "0") return "false";
+  throw new Error(`invalid boolean value for ${key}: expected true or false`);
+}
+
+function isCommentRawLine(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.startsWith("#") || trimmed.startsWith("//");
+}
+
+function assertCleanFpfileScalar(value: string, label: string): void {
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new Error(`invalid control character in ${label}`);
+  }
+}
+
+export interface FpfileValidationResult {
+  entries: FpfileEntry[];
+  map: Record<string, string>;
+  warnings: string[];
+}
+
+/**
+ * Validate and normalize parsed fpfile entries for raw/full replacement writes.
+ * Rejects malformed non-comment lines, control characters, BiDi internal-only
+ * keys, and deprecated kernel keys; collapses duplicate keys (last value wins);
+ * normalizes boolean values; and drops optional canvas noise / stale geolocation
+ * keys when their parent mode switch is turned off.
+ */
+export function validateFpfileEntries(
+  input: string | FpfileEntry[],
+  opts: { allowEmpty?: boolean } = {},
+): FpfileValidationResult {
+  const rawEntries = typeof input === "string" ? parseFpfile(input) : input;
+  const warnings: string[] = [];
+  const lastValues = new Map<string, string>();
+  const keyCounts = new Map<string, number>();
+
+  for (const entry of rawEntries) {
+    if (!("key" in entry)) {
+      assertCleanFpfileScalar(entry.raw, `fpfile line "${entry.raw.slice(0, 40)}"`);
+      if (!isCommentRawLine(entry.raw)) {
+        throw new Error(`invalid fpfile line (expected key:value or comment): ${entry.raw.slice(0, 80)}`);
+      }
+      continue;
+    }
+    const key = entry.key.trim();
+    if (!key) throw new Error("fpfile key cannot be empty");
+    assertCleanFpfileScalar(key, `fpfile key "${key}"`);
+    assertCleanFpfileScalar(entry.value, `fpfile value for "${key}"`);
+    if (key.includes(":")) throw new Error(`fpfile key cannot contain ":": ${key}`);
+    if (FPFILE_INTERNAL_ONLY_KEYS.has(key)) {
+      throw new Error(`BiDi emulation-only key "${key}" cannot be written to fpfile.txt`);
+    }
+    if (FPFILE_DEPRECATED_KEYS.has(key)) {
+      throw new Error(`deprecated kernel key "${key}" is not allowed in fpfile.txt`);
+    }
+
+    let value = entry.value;
+    if (FPFILE_BOOLEAN_KEYS.has(key)) {
+      value = normalizeFpfileBooleanValue(value, key);
+    } else if (key === "canvas.mode") {
+      const mode = value.trim().toLowerCase();
+      if (mode !== "pixel" && mode !== "off") {
+        throw new Error(`invalid canvas.mode: expected "pixel" or "off"`);
+      }
+      value = mode;
+    }
+    keyCounts.set(key, (keyCounts.get(key) ?? 0) + 1);
+    lastValues.set(key, value);
+  }
+
+  if (lastValues.size === 0 && !opts.allowEmpty) {
+    throw new Error("fpfile.txt cannot be empty");
+  }
+
+  const removeSet = new Set<string>();
+  if (lastValues.get("canvas.mode") === "off") {
+    const removedCanvas = CANVAS_NOISE_KEYS.filter((k) => lastValues.has(k));
+    if (removedCanvas.length > 0) {
+      for (const k of removedCanvas) {
+        removeSet.add(k);
+        lastValues.delete(k);
+      }
+      warnings.push(`canvas.mode=off: removed ${removedCanvas.join(", ")}`);
+    }
+  }
+  if (lastValues.get("geolocation.enabled") === "false") {
+    const removedGeo = [...STALE_GEOLOCATION_KEYS].filter((k) => lastValues.has(k));
+    if (removedGeo.length > 0) {
+      for (const k of removedGeo) {
+        removeSet.add(k);
+        lastValues.delete(k);
+      }
+      warnings.push(`geolocation.enabled=false: removed ${removedGeo.join(", ")}`);
+    }
+  }
+
+  for (const [key, count] of keyCounts) {
+    if (count > 1 && !removeSet.has(key)) {
+      warnings.push(`duplicate key "${key}" collapsed (${count} lines -> kept last value)`);
+    }
+  }
+
+  const emitted = new Set<string>();
+  const entries: FpfileEntry[] = [];
+  for (const entry of rawEntries) {
+    if (!("key" in entry)) {
+      entries.push({ raw: entry.raw });
+      continue;
+    }
+    const key = entry.key.trim();
+    if (removeSet.has(key) || emitted.has(key)) continue;
+    emitted.add(key);
+    entries.push({ key, value: lastValues.get(key)! });
+  }
+
+  return { entries, map: fpfileEntriesToMap(entries), warnings };
+}
+
+/**
+ * Patch ordered fpfile entries in place while preserving comments and untouched
+ * keys. For every patched key, updates its first occurrence and removes all
+ * subsequent duplicate lines with the same key; new keys are appended in order.
+ */
+export function patchFpfileEntries(
+  existingEntries: FpfileEntry[],
+  patch: Record<string, string | null | undefined>,
+  removeKeys?: Iterable<string>,
+): FpfileEntry[] {
+  const removeSet = new Set<string>();
+  for (const rawKey of removeKeys ?? []) {
+    const key = rawKey.trim();
+    if (key) removeSet.add(key);
+  }
+
+  const normalizedPatch = new Map<string, string>();
+  for (const [rawKey, rawValue] of Object.entries(patch)) {
+    const key = rawKey.trim();
+    if (!key) throw new Error("fpfile key cannot be empty");
+    assertCleanFpfileScalar(key, `fpfile key "${key}"`);
+    if (key.includes(":")) throw new Error(`fpfile key cannot contain ":": ${key}`);
+    if (rawValue === null || rawValue === undefined) {
+      removeSet.add(key);
+      continue;
+    }
+    if (FPFILE_INTERNAL_ONLY_KEYS.has(key)) {
+      throw new Error(`BiDi emulation-only key "${key}" cannot be written to fpfile.txt`);
+    }
+    if (FPFILE_DEPRECATED_KEYS.has(key)) {
+      throw new Error(`deprecated kernel key "${key}" is not allowed in fpfile.txt`);
+    }
+    assertCleanFpfileScalar(rawValue, `fpfile value for "${key}"`);
+    let value = rawValue;
+    if (FPFILE_BOOLEAN_KEYS.has(key)) {
+      value = normalizeFpfileBooleanValue(value, key);
+    } else if (key === "canvas.mode") {
+      const mode = value.trim().toLowerCase();
+      if (mode !== "pixel" && mode !== "off") {
+        throw new Error(`invalid canvas.mode: expected "pixel" or "off"`);
+      }
+      value = mode;
+    }
+    removeSet.delete(key);
+    normalizedPatch.set(key, value);
+  }
+
+  if (normalizedPatch.get("canvas.mode") === "off") {
+    for (const k of CANVAS_NOISE_KEYS) {
+      normalizedPatch.delete(k);
+      removeSet.add(k);
+    }
+  }
+
+  if (normalizedPatch.get("geolocation.enabled") === "false") {
+    for (const k of STALE_GEOLOCATION_KEYS) {
+      normalizedPatch.delete(k);
+      removeSet.add(k);
+    }
+  }
+
+  const applied = new Set<string>();
+  const out: FpfileEntry[] = [];
+  for (const entry of existingEntries) {
+    if (!("key" in entry)) {
+      out.push(entry);
+      continue;
+    }
+    if (removeSet.has(entry.key)) continue;
+    if (normalizedPatch.has(entry.key)) {
+      if (!applied.has(entry.key)) {
+        applied.add(entry.key);
+        out.push({ key: entry.key, value: normalizedPatch.get(entry.key)! });
+      }
+      // Drop any subsequent duplicate lines for the target key.
+      continue;
+    }
+    out.push(entry);
+  }
+
+  for (const [key, value] of normalizedPatch) {
+    if (!applied.has(key)) out.push({ key, value });
+  }
+  return out;
 }
 
 /** Serialize entries the way the kernel writer does: UTF-8, LF only, trailing LF. */

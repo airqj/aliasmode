@@ -193,7 +193,12 @@ geo = _builder.GeoInfo(
     source="aliasmode-create",
 )
 
-rng = random.Random(f"aliasmode-fp:{profile_id}")
+raw_seed = spec.get("seed")
+seed_str = str(raw_seed).strip() if raw_seed is not None and str(raw_seed).strip() else f"aliasmode-fp:{profile_id}"
+rng = random.Random(seed_str)
+canvas_mode = str(spec.get("canvasMode") or "pixel").strip().lower()
+if canvas_mode not in ("pixel", "off"):
+    canvas_mode = "pixel"
 fp = _builder.pick_fingerprint(geo, firefox_version=int(firefox_major), rng=rng)
 base_lang = locale.split("-")[0].lower()
 if fp.language_primary.lower() != locale.lower():
@@ -211,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix="aliasmode-ruyipage-") as tmp:
         webrtc_ice_proxy_only=True if has_proxy else None,
         geolocation_enabled=False,
         geolocation_permission="prompt",
-        canvas_mode="pixel",
+        canvas_mode=canvas_mode,
         extra={"touch.maxTouchPoints": "0"},
     )
     raw_content = fpfile.read_text(encoding="utf-8", errors="replace")
@@ -227,6 +232,13 @@ DROP_GEO_KEYS = {
     "geolocation.speed",
     "geolocation.timestamp",
 }
+CANVAS_NOISE_KEYS = {
+    "canvas.seed",
+    "canvas.strength",
+    "canvas.preserveAlpha",
+    "canvas.preserveWhitePoint",
+    "canvas.pngMetadata",
+}
 entries = {}
 for raw_line in raw_content.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
     line = raw_line.strip()
@@ -236,8 +248,13 @@ for raw_line in raw_content.replace("\r\n", "\n").replace("\r", "\n").split("\n"
     if not sep:
         continue
     key = key.strip()
-    if key and key not in DROP_GEO_KEYS:
-        entries[key] = value.strip()
+    if not key or key in DROP_GEO_KEYS:
+        continue
+    if canvas_mode == "off" and key in CANVAS_NOISE_KEYS:
+        continue
+    entries[key] = value.strip()
+if canvas_mode == "off":
+    entries["canvas.mode"] = "off"
 content = "".join(f"{key}:{value}\n" for key, value in entries.items())
 
 width, height = spec.get("screen") or [1920, 1080]
@@ -268,6 +285,8 @@ export async function generateRuyipageFpfileViaPython(a: {
   profileId?: string;
   timezone?: string;
   locale?: string;
+  seed?: string;
+  canvasMode?: "pixel" | "off";
 }): Promise<{ fpfileContent: string; emulation: RuyipageEmulationConfig }> {
   const python = findPython(process.env);
   if (!python) throw new Error("no python interpreter found for ruyipage fpfile generation (set RUYIPAGE_PYTHON_PATH)");
@@ -279,6 +298,8 @@ export async function generateRuyipageFpfileViaPython(a: {
     screen: [width, height],
     firefoxMajor: a.firefoxMajor,
     hasProxy: Boolean(a.proxy),
+    ...(a.seed ? { seed: a.seed } : {}),
+    ...(a.canvasMode ? { canvasMode: a.canvasMode } : {}),
   };
   // Isolated mode ignores PYTHONPATH/PYTHONHOME/user site-packages so the bundled
   // interpreter only sees its own stdlib and ruyipage; -X utf8 keeps JSON UTF-8 everywhere.
