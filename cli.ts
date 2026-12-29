@@ -23,7 +23,12 @@
 import { parseExport, decodeText, splitRecords } from "./parse.ts";
 import { ProfileStore } from "./store.ts";
 import { Launcher, readSnapshotChildBounded } from "./launcher.ts";
-import { setRuyipagePublicHost, wrapLauncherWithRuyipage } from "./ruyipage-ext/index.ts";
+import {
+  automationApiHostname,
+  configureRuyipagePublicHost,
+  dashboardHostname,
+  wrapLauncherWithRuyipage,
+} from "./ruyipage-ext/index.ts";
 import { linuxChromiumSandboxBlocked } from "./aliasmode-chromium.ts";
 import { AutofillBridge } from "./autofill-bridge.ts";
 import {
@@ -100,17 +105,6 @@ function flag(args: string[], name: string): string | undefined {
 }
 function has(args: string[], name: string): boolean {
   return args.includes(`--${name}`);
-}
-function flagValue(args: string[], name: string): string | undefined {
-  const value = flag(args, name)?.trim();
-  return value && !value.startsWith("--") ? value : undefined;
-}
-export function dashboardHostname(args: string[], allowLan: boolean): string {
-  if (!allowLan) return "127.0.0.1";
-  return flagValue(args, "host") ?? (process.env.ALIASMODE_HOST?.trim() || "127.0.0.1");
-}
-function configureRuyipagePublicHost(args: string[]): void {
-  setRuyipagePublicHost(flagValue(args, "public-host") ?? process.env.ALIASMODE_PUBLIC_HOST);
 }
 
 export const CLOAKPIT_IMPORT_COMMAND = "__import-cloakpit";
@@ -2975,7 +2969,7 @@ async function main() {
         ? serveDesktopAutomationApi({
             launcher,
             store,
-            hostname: flagValue(rest, "host") ?? (process.env.ALIASMODE_HOST?.trim() || "0.0.0.0"),
+            hostname: automationApiHostname(rest),
             lifecycleAdmission: lifecycleAdmission!,
             appConfig,
             scriptBusy: (id) => server.scriptBusy(id),

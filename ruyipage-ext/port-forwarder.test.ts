@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dashboardHostname } from "../cli.ts";
+import { dashboardHostname } from "./index.ts";
 import { deterministicSeed } from "../fingerprint.ts";
 import type { Launcher } from "../launcher.ts";
 import { ProfileStore } from "../store.ts";

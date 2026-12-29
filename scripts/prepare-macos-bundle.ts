@@ -6,7 +6,7 @@ import { FIREFOX_RUNTIME_VERSION, firefoxBuildForHost, installFirefox } from "..
 import { installSourceNode } from "../source-runtime.ts";
 import { ALIASMODE_VERSION } from "../version.ts";
 import { compileSidecar, stageAgentRuntime } from "./prepare-windows-bundle.ts";
-import { bundledPythonTarget, prepareBundledPython } from "./prepare-python-runtime.ts";
+import { bundledPythonTarget, prepareBundledPython } from "../ruyipage-ext/packaging/prepare-python-runtime.ts";
 
 async function run(command: string[]): Promise<void> {
   const child = Bun.spawn(command, { stdout: "inherit", stderr: "inherit" });

@@ -61,8 +61,15 @@ export {
   createRuyipageInterceptor,
   injectFirefoxBidiFields,
   decorateBidiResponse,
+  interceptAutomationRequest,
   type RuyipageInterceptorDeps,
 } from "./api-interceptor.ts";
+export {
+  cliFlagValue,
+  dashboardHostname,
+  automationApiHostname,
+  configureRuyipagePublicHost,
+} from "./cli-host.ts";
 export {
   BidiPortRegistry,
   BIDI_PORT_REGISTRY_FILE,

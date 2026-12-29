@@ -190,6 +190,26 @@ export async function decorateBidiResponse(
   return res;
 }
 
+const ruyipageInterceptors = new WeakMap<Launcher, ReturnType<typeof createRuyipageInterceptor>>();
+
+export async function interceptAutomationRequest(
+  req: Request,
+  opts: { launcher: Launcher; store: ProfileStore; remoteOrCloud?: boolean },
+  next: () => Promise<Response>,
+): Promise<Response> {
+  const { launcher, store } = opts;
+  if (opts.remoteOrCloud) {
+    const res = await next();
+    return decorateBidiResponse(req, res, { launcher, store });
+  }
+  let interceptor = ruyipageInterceptors.get(launcher);
+  if (!interceptor) {
+    interceptor = createRuyipageInterceptor({ store, launcher, localCreate: true });
+    ruyipageInterceptors.set(launcher, interceptor);
+  }
+  return interceptor(req, next);
+}
+
 function isObject(value: unknown): value is Record<string, any> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }

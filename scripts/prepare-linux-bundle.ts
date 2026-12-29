@@ -5,7 +5,7 @@ import { FIREFOX_RUNTIME_VERSION, firefoxBuildForHost, installFirefox } from "..
 import { installSourceNode } from "../source-runtime.ts";
 import { ALIASMODE_VERSION } from "../version.ts";
 import { compileSidecar, stageAgentRuntime } from "./prepare-windows-bundle.ts";
-import { bundledPythonTarget, prepareBundledPython } from "./prepare-python-runtime.ts";
+import { bundledPythonTarget, prepareBundledPython } from "../ruyipage-ext/packaging/prepare-python-runtime.ts";
 
 const BUN_TARGET = "bun-linux-x64-baseline";
 const RUST_TARGET = "x86_64-unknown-linux-gnu";

@@ -12,8 +12,7 @@ import trayPanel from "./web/tray-panel.html";
 import index from "./web/index.html";
 import { profileDisplayNo, type Launcher } from "./launcher.ts";
 import {
-  createRuyipageInterceptor,
-  decorateBidiResponse,
+  interceptAutomationRequest,
   ruyipageOwnerAcquirer,
 } from "./ruyipage-ext/index.ts";
 import type { ProfileStore } from "./store.ts";
@@ -184,30 +183,16 @@ function isCloudProfileRoute(req: Request): boolean {
       pathname === "/api/v1/user/update"));
 }
 
-const ruyipageInterceptors = new WeakMap<Launcher, ReturnType<typeof createRuyipageInterceptor>>();
-
-function ruyipageInterceptorFor(launcher: Launcher, store: ProfileStore) {
-  let interceptor = ruyipageInterceptors.get(launcher);
-  if (!interceptor) {
-    interceptor = createRuyipageInterceptor({ store, launcher, localCreate: true });
-    ruyipageInterceptors.set(launcher, interceptor);
-  }
-  return interceptor;
-}
-
 async function handleAutomationRequest(
   req: Request,
   opts: DashboardServerOptions,
   lifecycle: BrowserLifecycleContext,
 ): Promise<Response> {
-  const { launcher, store } = opts;
-  const inner = () => handleAutomationRequestInner(req, opts, lifecycle);
-  // Remote hub and Cloud own the roster and browser control; still decorate Firefox BiDi fields without LAN rewriting.
-  if (opts.remote || opts.cloudBrowser) {
-    const res = await inner();
-    return decorateBidiResponse(req, res, { launcher, store });
-  }
-  return ruyipageInterceptorFor(launcher, store)(req, inner);
+  return interceptAutomationRequest(
+    req,
+    { launcher: opts.launcher, store: opts.store, remoteOrCloud: Boolean(opts.remote || opts.cloudBrowser) },
+    () => handleAutomationRequestInner(req, opts, lifecycle),
+  );
 }
 
 async function handleAutomationRequestInner(

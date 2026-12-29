@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { extractZipTo } from "../unzip.ts";
-import { bundledPythonTarget, prepareBundledPython } from "./prepare-python-runtime.ts";
+import { bundledPythonTarget, prepareBundledPython } from "../ruyipage-ext/packaging/prepare-python-runtime.ts";
 import { ALIASMODE_VERSION } from "../version.ts";
 
 export const NODE_WINDOWS_X64_VERSION = "22.23.2";
