@@ -789,6 +789,11 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       }
       if (stopped) {
         await ruyipagePortForwards(deps.launcher).close(userId).catch(() => {});
+      } else if (typeof deps.launcher.active === "function") {
+        const stillActive = await deps.launcher.active(userId).catch(() => true);
+        if (!stillActive) {
+          await ruyipagePortForwards(deps.launcher).close(userId).catch(() => {});
+        }
       }
     }
     return res;

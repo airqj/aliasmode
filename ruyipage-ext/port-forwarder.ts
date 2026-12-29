@@ -702,6 +702,16 @@ export class RuyipagePortForwards {
     return false;
   }
 
+  activeProfileIds(): string[] {
+    const ids: string[] = [];
+    for (const profileId of this.entries.keys()) {
+      if (this.hasActive(profileId)) {
+        ids.push(profileId);
+      }
+    }
+    return ids;
+  }
+
   endpoints(profileId: string): RuyipageForwardEndpoint[] {
     const map = this.entries.get(profileId);
     if (!map) return [];

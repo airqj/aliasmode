@@ -353,8 +353,21 @@ export function wrapLauncherWithRuyipage(
     }
   };
 
+  const closeStaleNonRuyipageForwards = async (): Promise<void> => {
+    for (const id of forwards.activeProfileIds()) {
+      if (isRuyipageDir(dirOf(id))) continue;
+      if (!store.getLaunch(id)) {
+        await forwards.close(id).catch(() => {});
+      }
+    }
+  };
+
   launcher.stop = async (id: string, expected?: LaunchGeneration): Promise<boolean> => {
-    if (!isRuyipageDir(dirOf(id))) return origStop(id, expected);
+    if (!isRuyipageDir(dirOf(id))) {
+      const ok = await origStop(id, expected);
+      if (ok) await forwards.close(id).catch(() => {});
+      return ok;
+    }
 
     const existingStop = stopsInFlight.get(id);
     if (existingStop) {
@@ -399,14 +412,22 @@ export function wrapLauncherWithRuyipage(
   };
 
   launcher.active = async (id: string): Promise<boolean> => {
-    if (!isRuyipageDir(dirOf(id))) return origActive(id);
+    if (!isRuyipageDir(dirOf(id))) {
+      const live = await origActive(id);
+      if (!live) await forwards.close(id).catch(() => {});
+      return live;
+    }
     if (startsInFlight.has(id)) return true;
     const launch = await liveRuyipageLaunch(id);
     return launch !== null;
   };
 
   launcher.certifiedActive = async (id: string): Promise<boolean> => {
-    if (!isRuyipageDir(dirOf(id))) return origCertifiedActive(id);
+    if (!isRuyipageDir(dirOf(id))) {
+      const live = await origCertifiedActive(id);
+      if (!live) await forwards.close(id).catch(() => {});
+      return live;
+    }
     if (startsInFlight.has(id)) return true;
     return launcher.active(id);
   };
@@ -476,11 +497,13 @@ export function wrapLauncherWithRuyipage(
       ruyipageCertified++;
     }
     if (!hasNonRuyipage) {
+      await closeStaleNonRuyipageForwards();
       return { certified: ruyipageCertified, stopped: stoppedBeforeUpstream };
     }
     // Upstream certifySurvivors re-scans store.listLaunches() and calls this.certifiedActive()
     // on remaining RuyiPage rows, so subtract ruyipageCertified to avoid double-counting.
     const rest = await origCertifySurvivors();
+    await closeStaleNonRuyipageForwards();
     return {
       certified: Math.max(0, rest.certified - ruyipageCertified) + ruyipageCertified,
       stopped: rest.stopped + stoppedBeforeUpstream,
@@ -504,9 +527,11 @@ export function wrapLauncherWithRuyipage(
       cleared++;
     }
     if (!hasNonRuyipage) {
+      await closeStaleNonRuyipageForwards();
       return { cleared };
     }
     const rest = await origReconcileOrphans();
+    await closeStaleNonRuyipageForwards();
     return { cleared: rest.cleared + cleared };
   };
 

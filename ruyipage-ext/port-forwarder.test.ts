@@ -1005,3 +1005,87 @@ test("native Firefox uses applyLanForwarding on LAN start/active and releases fo
   expect((await okStopRes.json()).code).toBe(0);
   expect(forwards.hasActive(nativeFf.id)).toBe(false);
 });
+
+test("native Firefox releases LAN forwarder on launcher.stop, dead active, reconcileOrphans, and dead HTTP stop", async () => {
+  const nativeFf = seedProfile("native-ff-lifecycle");
+  let isLive = true;
+  const baseLauncher = {
+    store,
+    userDataDir: (id: string) => join(root, "profiles", id),
+    bidiPortRange: { start: 15000, end: 19999 },
+    stop: async () => {
+      isLive = false;
+      return true;
+    },
+    active: async () => isLive,
+    certifiedActive: async () => isLive,
+    profileDeletionBlocked: () => false,
+    certifySurvivors: async () => ({ certified: 0, stopped: 0 }),
+    reconcileOrphans: async () => ({ cleared: 0 }),
+    start: async () => ({}),
+  } as unknown as Launcher;
+  const launcher = wrapLauncherWithRuyipage(baseLauncher);
+  const forwards = ruyipagePortForwards(launcher);
+  cleanup.push(() => forwards.closeAll());
+
+  const targetPort = await freeLoopbackPort();
+  const fwdStartPort = await freeLoopbackPort();
+  const intercept = createRuyipageInterceptor({
+    store,
+    launcher,
+    bidiPortRange: { start: fwdStartPort, end: fwdStartPort + 5 },
+    resolveForwardTarget: (req) => {
+      const host = new URL(req.url).hostname;
+      return host === "127.0.0.1" ? null : { listenHost: "127.0.0.1", publicHost: host };
+    },
+  });
+
+  const bindLanForwarder = async () => {
+    const res = await intercept(
+      new Request(`http://192.168.1.20:50400/api/v1/browser/start?user_id=${nativeFf.id}`),
+      async () =>
+        Response.json({
+          code: 0,
+          msg: "success",
+          data: {
+            debug_port: String(targetPort),
+            ws: { puppeteer: `ws://127.0.0.1:${targetPort}/session` },
+          },
+        }),
+    );
+    expect(res.status).toBe(200);
+    expect(forwards.hasActive(nativeFf.id)).toBe(true);
+    expect(launcher.profileDeletionBlocked(nativeFf.id)).toBe(true);
+  };
+
+  // 1) Desktop UI stop via launcher.stop() releases forwarder and unblocks deletion.
+  isLive = true;
+  await bindLanForwarder();
+  expect(await launcher.stop(nativeFf.id)).toBe(true);
+  expect(forwards.hasActive(nativeFf.id)).toBe(false);
+  expect(launcher.profileDeletionBlocked(nativeFf.id)).toBe(false);
+
+  // 2) Crash / manual close: active() returning false releases forwarder.
+  isLive = false;
+  await bindLanForwarder();
+  expect(await launcher.active(nativeFf.id)).toBe(false);
+  expect(forwards.hasActive(nativeFf.id)).toBe(false);
+  expect(launcher.profileDeletionBlocked(nativeFf.id)).toBe(false);
+
+  // 3) Crash / orphan cleanup via reconcileOrphans() releases stale forwarder.
+  await bindLanForwarder();
+  await launcher.reconcileOrphans();
+  expect(forwards.hasActive(nativeFf.id)).toBe(false);
+  expect(launcher.profileDeletionBlocked(nativeFf.id)).toBe(false);
+
+  // 4) HTTP stop returning code !== 0 when process is already dead still releases forwarder.
+  isLive = false;
+  await bindLanForwarder();
+  const deadStopRes = await intercept(
+    new Request(`http://192.168.1.20:50400/api/v1/browser/stop?user_id=${nativeFf.id}`),
+    async () => Response.json({ code: -1, msg: "profile not running", data: {} }),
+  );
+  expect((await deadStopRes.json()).code).toBe(-1);
+  expect(forwards.hasActive(nativeFf.id)).toBe(false);
+  expect(launcher.profileDeletionBlocked(nativeFf.id)).toBe(false);
+});
