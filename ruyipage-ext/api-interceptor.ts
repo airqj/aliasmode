@@ -587,6 +587,7 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       const profile = deps.store.getProfile(id);
       if (!profile) continue;
       item.user_proxy_config = adsPowerProxyConfig(profile.proxy);
+      item.engine = profile.engine;
       const dir = dirOf(id);
       if (isRuyipageDir(dir)) {
         item.engine = "firefox";
@@ -688,10 +689,10 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       payload.data = injected;
       changed = true;
     }
-    if (ruyipage) {
+    if (isFirefox) {
       const forwarded = await applyLanForwarding(req, userId, payload);
       if (forwarded instanceof Response) return forwarded;
-      return Response.json(forwarded, { status: res.status });
+      if (forwarded !== payload) return Response.json(forwarded, { status: res.status });
     }
     return changed ? Response.json(payload, { status: res.status }) : res;
   }
@@ -731,7 +732,7 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       payload.data = injected;
       changed = true;
     }
-    if (ruyipage) {
+    if (isFirefox) {
       const forwarded = await applyLanForwarding(req, userId, payload);
       if (forwarded instanceof Response) return forwarded;
       if (forwarded !== payload) return Response.json(forwarded, { status: res.status });
@@ -777,7 +778,20 @@ export function createRuyipageInterceptor(deps: RuyipageInterceptorDeps) {
       const ownerLeases = deps.ownerLeases ?? getOrCreateOwnerLeaseManager(deps.launcher, deps.store);
       await ownerLeases.forceReleaseAll(userId).catch(() => {});
     }
-    return next();
+    const res = await next();
+    if (userId && res.ok) {
+      let stopped = false;
+      try {
+        const payload = await res.clone().json();
+        stopped = isObject(payload) && payload.code === 0;
+      } catch {
+        stopped = false;
+      }
+      if (stopped) {
+        await ruyipagePortForwards(deps.launcher).close(userId).catch(() => {});
+      }
+    }
+    return res;
   }
 
   return async function interceptRuyipageRequest(

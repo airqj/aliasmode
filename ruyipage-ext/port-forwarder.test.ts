@@ -843,3 +843,165 @@ test("F8 regression: dashboardHostname enforces loopback when allowLan is false 
   process.env.ALIASMODE_HOST = "0.0.0.0";
   expect(dashboardHostname(["--host", "0.0.0.0"], false)).toBe("127.0.0.1");
 });
+
+test("user/list exposes engine for native Firefox, RuyiPage, and Chromium profiles", async () => {
+  const nativeFf = seedProfile("native-ff");
+  const ruyi = seedProfile("ruyi-ff");
+  ruyiDir(ruyi.id);
+  const chromium: Profile = {
+    id: "cr-prof",
+    accId: "",
+    name: "cr-prof",
+    group: "",
+    username: "",
+    password: "",
+    twofa: "",
+    proxy: null,
+    ua: "",
+    timezone: "Asia/Shanghai",
+    screenWidth: 1920,
+    screenHeight: 1080,
+    fingerprintSeed: deterministicSeed("cr-prof"),
+    cookies: [],
+    seeded: false,
+    engine: "chromium",
+  };
+  store.upsertProfile(chromium);
+
+  const fakeLauncher = {
+    userDataDir: (id: string) => join(root, "profiles", id),
+  } as unknown as Launcher;
+
+  const intercept = createRuyipageInterceptor({ store, launcher: fakeLauncher });
+  const res = await intercept(
+    new Request("http://127.0.0.1:50400/api/v1/user/list?page=1&page_size=20"),
+    async () =>
+      Response.json({
+        code: 0,
+        msg: "success",
+        data: {
+          list: [
+            { user_id: nativeFf.id, name: "native" },
+            { user_id: ruyi.id, name: "ruyi" },
+            { user_id: chromium.id, name: "chrome" },
+          ],
+        },
+      }),
+  );
+  const body = await res.json();
+  expect(body.code).toBe(0);
+  const [itemNative, itemRuyi, itemCr] = body.data.list;
+  expect(itemNative.engine).toBe("firefox");
+  expect(itemNative.firefox_runtime).toBeUndefined();
+  expect(itemRuyi.engine).toBe("firefox");
+  expect(itemRuyi.firefox_runtime).toBe("ruyipage");
+  expect(itemRuyi.fingerprint_config).toBeDefined();
+  expect(itemCr.engine).toBe("chromium");
+  expect(itemCr.firefox_runtime).toBeUndefined();
+});
+
+test("native Firefox uses applyLanForwarding on LAN start/active and releases forwarder on stop", async () => {
+  const nativeFf = seedProfile("native-ff-lan");
+  const fakeLauncher = {
+    userDataDir: (id: string) => join(root, "profiles", id),
+    bidiPortRange: { start: 15000, end: 19999 },
+  } as unknown as Launcher;
+  const forwards = ruyipagePortForwards(fakeLauncher);
+  cleanup.push(() => forwards.closeAll());
+
+  const targetPort = await freeLoopbackPort();
+  const fwdStartPort = await freeLoopbackPort();
+  let ensureCalls = 0;
+
+  const intercept = createRuyipageInterceptor({
+    store,
+    launcher: fakeLauncher,
+    bidiPortRange: { start: fwdStartPort, end: fwdStartPort + 5 },
+    resolveForwardTarget: (req) => {
+      const host = new URL(req.url).hostname;
+      return host === "127.0.0.1" ? null : { listenHost: "127.0.0.1", publicHost: host };
+    },
+    ensureForwarder: async (profileId, target, port) => {
+      ensureCalls++;
+      return forwards.ensure(profileId, target, port, {
+        portRange: { start: fwdStartPort, end: fwdStartPort + 5 },
+      });
+    },
+  });
+
+  const startUpstream = async () =>
+    Response.json({
+      code: 0,
+      msg: "success",
+      data: {
+        engine: "firefox",
+        ws: {
+          puppeteer: `ws://127.0.0.1:${targetPort}/session`,
+          playwright: `ws://127.0.0.1:44444/playwright`,
+        },
+        webSocketUrl: `ws://127.0.0.1:${targetPort}/session`,
+        debug_port: String(targetPort),
+      },
+    });
+
+  // Loopback leaves ws intact and does not create a forwarder.
+  const loopRes = await intercept(
+    new Request(`http://127.0.0.1:50400/api/v1/browser/start?user_id=${nativeFf.id}`),
+    startUpstream,
+  );
+  const loopBody = await loopRes.json();
+  expect(ensureCalls).toBe(0);
+  expect(loopBody.data.ws.puppeteer).toBe(`ws://127.0.0.1:${targetPort}/session`);
+  expect(loopBody.data.public_debug_port).toBeUndefined();
+
+  // LAN start creates a forwarder and rewrites URLs.
+  const lanRes = await intercept(
+    new Request(`http://192.168.1.20:50400/api/v1/browser/start?user_id=${nativeFf.id}`),
+    startUpstream,
+  );
+  const lanBody = await lanRes.json();
+  expect(ensureCalls).toBe(1);
+  expect(forwards.hasActive(nativeFf.id)).toBe(true);
+  const pubPort = Number(lanBody.data.public_debug_port);
+  expect(pubPort).toBeGreaterThanOrEqual(fwdStartPort);
+  expect(lanBody.data.ws.puppeteer).toBe(`ws://192.168.1.20:${pubPort}/session`);
+  expect(lanBody.data.ws.playwright).toBeUndefined();
+  expect(lanBody.data.webSocketUrl).toBe(`ws://192.168.1.20:${pubPort}/session`);
+  expect(lanBody.data.firefox_runtime).toBeUndefined();
+
+  // LAN active also runs through applyLanForwarding.
+  const activeRes = await intercept(
+    new Request(`http://192.168.1.20:50400/api/v1/browser/active?user_id=${nativeFf.id}`),
+    async () =>
+      Response.json({
+        code: 0,
+        msg: "success",
+        data: {
+          status: "Active",
+          engine: "firefox",
+          ws: { puppeteer: `ws://127.0.0.1:${targetPort}/session` },
+          debug_port: String(targetPort),
+        },
+      }),
+  );
+  const activeBody = await activeRes.json();
+  expect(ensureCalls).toBe(2);
+  expect(activeBody.data.public_debug_port).toBe(String(pubPort));
+  expect(activeBody.data.ws.puppeteer).toBe(`ws://192.168.1.20:${pubPort}/session`);
+
+  // Failed stop keeps the forwarder alive.
+  const failStopRes = await intercept(
+    new Request(`http://192.168.1.20:50400/api/v1/browser/stop?user_id=${nativeFf.id}`),
+    async () => Response.json({ code: -1, msg: "teardown unconfirmed", data: {} }),
+  );
+  expect((await failStopRes.json()).code).toBe(-1);
+  expect(forwards.hasActive(nativeFf.id)).toBe(true);
+
+  // Successful stop releases the forwarder even though profile is native Firefox.
+  const okStopRes = await intercept(
+    new Request(`http://192.168.1.20:50400/api/v1/browser/stop?user_id=${nativeFf.id}`),
+    async () => Response.json({ code: 0, msg: "success", data: {} }),
+  );
+  expect((await okStopRes.json()).code).toBe(0);
+  expect(forwards.hasActive(nativeFf.id)).toBe(false);
+});
