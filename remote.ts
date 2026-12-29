@@ -118,6 +118,8 @@ export interface OpenResult {
   port?: number;
   error?: string;
   warning?: string; // opened anyway despite another operator's lock
+  /** Saved tabs came back. */
+  restoredTabs?: boolean;
 }
 
 type PushSessionOutcome = "stored" | "declined";
@@ -967,6 +969,7 @@ export class RemoteCoordinator {
         ws,
         port,
         lockedBy,
+        ...(savedTabs.length > 0 ? { restoredTabs: true } : {}),
         warning: [this.advisoryLaunches.get(profileId), launchWarning].filter(Boolean).join(" ") || undefined,
       };
     } catch (e) {

@@ -4,7 +4,8 @@ import { mkdtempSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProfileStore } from "./store.ts";
-import { parseExport } from "./parse.ts";
+import { buildNewProfile } from "./create.ts";
+import { parseExport, serializeAdsTxt } from "./parse.ts";
 import type { Profile } from "./types.ts";
 
 const SAMPLE = `id=k1d0cd11
@@ -690,4 +691,86 @@ test("resetIdentity clears the saved session and cookies and keeps the account f
   for (const key of ["hardware", "displayScale", "fpObserved", "fpExpected", "fpVerdict"]) expect(reset).not.toHaveProperty(key);
   expect(reset).toMatchObject({ name: saved.name, group: saved.group, password: saved.password, twofa: saved.twofa, proxy: saved.proxy, tags: ["t"], extensions: ["ext"] });
   store.close();
+});
+
+test("store persists cloudVersion in roster fields and clears displayScale and identity on authoritative restores", () => {
+  const store = memStore();
+  const base = parseExport(SAMPLE).profiles[0]!;
+  store.upsertProfile({
+    ...base,
+    chromiumRuntime: "aliasmode",
+    displayScale: 1.5,
+    identity: { gpu: { vendor: "nvidia", anchor: "windows-d3d11-nvidia-0947761dfbe9" }, mediaCatalogue: 2 },
+  });
+  store.setCloudVersion(base.id, 4);
+  expect(store.listRosterFields().get(base.id)?.cloudVersion).toBe(4);
+
+  store.setDisplayScale(base.id, undefined);
+  store.setIdentity(base.id, undefined);
+  store.setCloudVersion(base.id, 5);
+  const reloaded = store.getProfile(base.id)!;
+  expect(reloaded.displayScale).toBeUndefined();
+  expect(reloaded.identity).toBeUndefined();
+  expect(store.listRosterFields().get(base.id)?.cloudVersion).toBe(5);
+  store.close();
+});
+
+test("a note is stored, kept by other edits and removed by an empty one", () => {
+  const store = new ProfileStore(":memory:");
+  const made = buildNewProfile({ name: "Noted", notes: " Warm up\nuntil Friday " }, () => false);
+  store.upsertProfile(made);
+  expect(store.getProfile(made.id)!.notes).toBe("Warm up\nuntil Friday");
+  // The text export has one line per field.
+  expect(serializeAdsTxt([store.getProfile(made.id)!])).toContain("\nnotes=Warm up until Friday\n");
+  store.upsertProfile({ ...store.getProfile(made.id)!, name: "Renamed" });
+  expect(store.getProfile(made.id)).toMatchObject({ name: "Renamed", notes: "Warm up\nuntil Friday" });
+  store.upsertProfile({ ...store.getProfile(made.id)!, notes: "" });
+  // Kept as an empty string, so the next Cloud save removes the note there too.
+  expect(store.getProfile(made.id)!.notes).toBe("");
+  store.close();
+});
+
+test("a proxy's exit country change is kept until it is dismissed or the old country returns", () => {
+  const store = new ProfileStore(":memory:");
+  const note = (country: string | undefined, ip: string, rotating?: boolean) => {
+    store.noteProxyExit("p", { country, ip, rotating });
+    return store.listProxyCountryChanges().get("p");
+  };
+  expect(note("US", "203.0.113.1")).toBeUndefined();
+  // The same address is the same exit, whatever country another lookup service names.
+  expect(note("CA", "203.0.113.1")).toBeUndefined();
+  // An answer without a country says nothing yet: the country that comes later for that address counts.
+  expect(note(undefined, "203.0.113.2")).toBeUndefined();
+  expect(note("DE", "203.0.113.2")).toEqual({ from: "US", to: "DE" });
+  expect(note("de", "203.0.113.3")).toEqual({ from: "US", to: "DE" });
+  expect(note("FR", "203.0.113.4")).toEqual({ from: "US", to: "FR" });
+  expect(note("US", "203.0.113.5")).toBeUndefined();
+  note("DE", "203.0.113.6");
+  store.dismissProxyCountryChange("p");
+  expect(note("DE", "203.0.113.7")).toBeUndefined();
+  expect(note("US", "203.0.113.8")).toEqual({ from: "DE", to: "US" });
+  // A rotating proxy does not warn, also at a later lookup that says nothing about rotation.
+  expect(note("FR", "203.0.113.9", true)).toBeUndefined();
+  expect(note("GB", "203.0.113.10")).toBeUndefined();
+  expect(note("US", "203.0.113.11", false)).toEqual({ from: "GB", to: "US" });
+  // One answer cannot show that a rotating proxy stopped rotating.
+  note("FR", "203.0.113.12", true);
+  store.noteProxyExit("p", { country: "GB", ip: "203.0.113.13", rotating: false, successes: 1 });
+  expect(store.listProxyCountryChanges().size).toBe(0);
+  store.keepProxyChecks(new Set());
+  expect(store.listProxyCountryChanges().size).toBe(0);
+  store.close();
+});
+
+test("a country that an earlier version saved with a check is the last known one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "proxy-exits-"));
+  const path = join(dir, "profiles.db");
+  const old = new ProfileStore(path);
+  old.saveProxyCheck("p", { status: "working", country: "US", ip: "203.0.113.1", checkedAt: 1 });
+  old.close();
+  const store = new ProfileStore(path);
+  store.noteProxyExit("p", { country: "DE", ip: "203.0.113.2" });
+  expect(store.listProxyCountryChanges().get("p")).toEqual({ from: "US", to: "DE" });
+  store.close();
+  rmSync(dir, { recursive: true, force: true });
 });

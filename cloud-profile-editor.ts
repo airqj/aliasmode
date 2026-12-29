@@ -8,11 +8,12 @@ import { localeAfterProxyExit, normalizeProfileLocale } from "./profile-locale.t
 import { decodePortableProfile, encodePortableProfile } from "./portable-profile.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
 import { proxyLegacyString } from "./proxy.ts";
+import { noteProfileProxy } from "./proxy-pool.ts";
 import type { ProfileStore } from "./store.ts";
 import type { CookieRecord, Profile } from "./types.ts";
 
 export type CloudProfileEditorClient = Pick<CloudClient, "getProfile" | "moveProfile" | "updateProfile">;
-type CloudProfileEditorStore = Pick<ProfileStore, "getLaunch">;
+type CloudProfileEditorStore = Pick<ProfileStore, "getLaunch" | "setProxyCheckProfile">;
 
 export interface CloudProfileEditView {
   id: string;
@@ -40,6 +41,7 @@ export interface CloudProfileEditView {
   fingerprintSeed: string;
   extensions: string[];
   tags: string;
+  notes: string;
   cookieCount: number;
   seeded: boolean;
   mobilePersona: boolean;
@@ -92,6 +94,7 @@ function editView(profile: Profile, expectedVersion: number): CloudProfileEditVi
     fingerprintSeed: String(profile.fingerprintSeed),
     extensions: profile.extensions ?? [],
     tags: (profile.tags ?? []).join(", "),
+    notes: profile.notes ?? "",
     cookieCount: profile.cookies.length,
     seeded: profile.seeded,
     mobilePersona: !!conversion,
@@ -179,6 +182,7 @@ export function applyProfileEdits(profile: Profile, set: Record<string, unknown>
       ? set.tags.map(String)
       : String(set.tags ?? "").split(",").map((tag) => tag.trim()).filter(Boolean);
   }
+  if ("notes" in set) profile.notes = String(set.notes ?? "").trim();
   return proxyChanged;
 }
 
@@ -264,6 +268,7 @@ export class CloudProfileEditor {
       session: authoritative.payload.session,
     } as PortableProfile;
     await this.cloud.updateProfile(profileId, { expectedVersion: updateVersion, payload });
+    noteProfileProxy(this.store, profile);
   }
 
   /**

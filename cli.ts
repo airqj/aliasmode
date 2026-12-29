@@ -52,7 +52,8 @@ import {
   canonicalUserPageUrl,
 } from "./session.ts";
 import { importBuffers, importInbox, watchInbox } from "./inbox.ts";
-import { ensureStateDirectories, profileDataPaths, resolveStateRoot, statePaths, type StatePaths } from "./paths.ts";
+import { ensureStateDirectories, profileDataPaths, resolveDefaultStateRoot, resolveStateRoot, statePaths, type StatePaths } from "./paths.ts";
+import { resolveEffectiveStoragePaths } from "./storage-location.ts";
 import { migrateLegacyState, type LegacyMigrationResult, type MigrationOptions } from "./migration.ts";
 import {
   AppConfigStore,
@@ -75,6 +76,7 @@ import type { Profile, ProfileEngine } from "./types.ts";
 import { SupabaseAuthClient } from "./supabase-auth.ts";
 import { systemProxyFetch } from "./system-proxy.ts";
 import { runDiagnostics } from "./diagnose.ts";
+import { localApiHeaders } from "./local-api-key.ts";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { hostname } from "node:os";
@@ -2442,7 +2444,7 @@ async function runCloudLauncherSmoke(paths: StatePaths, rest: string[]): Promise
     true,
     paths.cloudProfiles,
     undefined,
-    join(paths.root, "runtimes"),
+    paths.runtimes,
   );
   const profile = smokeProfile(
     profileId,
@@ -2604,7 +2606,16 @@ async function main() {
   if (await dispatchReadSessionWorker(argv)) return;
 
   const [cmd, ...rest] = argv;
-  const paths = statePaths(resolveStateRoot(rest));
+  const defaultStateRoot = resolveDefaultStateRoot(rest);
+  const explicitStateRoot = flag(rest, "state-root");
+  const effectiveStorage = resolveEffectiveStoragePaths({
+    defaultStateRoot,
+    explicitStateRoot,
+  });
+  if (effectiveStorage.warning) {
+    console.warn(`[aliasmode] ${effectiveStorage.warning}`);
+  }
+  const paths = statePaths(effectiveStorage.activeDataDir, effectiveStorage.activeRuntimesDir);
   if (cmd === "setup") {
     ensureStateDirectories(paths);
     try {
@@ -2650,7 +2661,11 @@ async function main() {
     return;
   }
   if (cmd === "__cloud-launcher-smoke") {
-    await runCloudLauncherSmoke(paths, rest);
+    await runCloudLauncherSmoke(paths, rest).catch((error) => {
+      // Synthetic profile and session: the reason is safe to print, and the CLI prints none itself.
+      console.error(`[aliasmode] Cloud launcher smoke failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    });
     console.log(has(rest, "windows-window-acceptance")
       ? "installed CloakBrowser search provider, native minimize, background page, session capture, target, HWND, and foreground acceptance passed"
       : "compiled sidecar opened, restored, captured, and closed a fresh and repeated cached Cloud profile");
@@ -2784,7 +2799,7 @@ async function main() {
         // attributes locks to this id; a per-operator token overrides it.
         const owner = defaultOperatorName(identityDbPath);
         console.log(`local instance "${owner}" (hub lock attribution: this box's operator id)`);
-        const launcher = makeLauncher(store, rest, true, profileDataRoot, undefined, join(paths.root, "runtimes"));
+        const launcher = makeLauncher(store, rest, true, profileDataRoot, undefined, paths.runtimes);
         await launcher.reconcileOrphans();
         prefetchBrowserRuntimes(launcher, store);
         const coord = new RemoteCoordinator({
@@ -2808,6 +2823,7 @@ async function main() {
           ? serveDesktopAutomationApi({
               launcher,
               store,
+              paths,
               remote: coord,
               lifecycleAdmission: lifecycleAdmission!,
               appConfig,
@@ -2823,6 +2839,7 @@ async function main() {
           lifecycleAdmission,
           appConfig,
           paths,
+          storage: effectiveStorage,
           defaultCloudUrl,
           cloudAuth,
           cloudConnection,
@@ -2840,6 +2857,7 @@ async function main() {
             admission: lifecycleAdmission!,
             store,
             launcher,
+            cancelOpens: () => launcher.cancelStarts(),
             remoteShutdown: (remainingMs) => drainRemoteShutdown(
               () => coord.releaseAll(),
               { maxDrainMs: Math.min(shutdownTimeoutMs, remainingMs) },
@@ -2887,7 +2905,7 @@ async function main() {
       // stale crash row rejects startup before it can be proven dead.
       console.log(`${configuredMode.mode} mode: preparing browser recovery`);
       console.log("startup: initializing autofill bridge");
-      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, join(paths.root, "runtimes"));
+      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, paths.runtimes);
       console.log(`startup: checking ${store.listLaunches().length} saved browser process(es)`);
       await launcher.reconcileOrphans();
       if (savedMode.mode !== "cloud") {
@@ -2907,6 +2925,7 @@ async function main() {
           ? serveDesktopAutomationApi({
               launcher,
               store,
+              paths,
               cloudBrowser,
               cloudConnection,
               lifecycleAdmission: lifecycleAdmission!,
@@ -2922,6 +2941,7 @@ async function main() {
           lifecycleAdmission,
           appConfig,
           paths,
+          storage: effectiveStorage,
           defaultCloudUrl,
           cloudAuth,
           cloudConnection,
@@ -2941,6 +2961,7 @@ async function main() {
             admission: lifecycleAdmission!,
             store,
             launcher,
+            cancelOpens: () => cloudBrowser ? cloudBrowser.cancelOpens() : launcher.cancelStarts(),
             ...(cloudBrowser ? {
               remoteShutdown: (remainingMs: number) => drainRemoteShutdown(
                 async () => {
@@ -2970,6 +2991,7 @@ async function main() {
             launcher,
             store,
             hostname: automationApiHostname(rest),
+            paths,
             lifecycleAdmission: lifecycleAdmission!,
             appConfig,
             scriptBusy: (id) => server.scriptBusy(id),
@@ -2983,6 +3005,7 @@ async function main() {
         lifecycleAdmission,
         appConfig,
         paths,
+        storage: effectiveStorage,
         defaultCloudUrl,
         cloudAuth,
         cloudConnection,
@@ -2999,6 +3022,7 @@ async function main() {
           admission: lifecycleAdmission!,
           store,
           launcher,
+          cancelOpens: () => launcher.cancelStarts(),
           stopInbox,
         }), desktopHealth, assignedPort, desktopCredentials!);
       }
@@ -3007,7 +3031,7 @@ async function main() {
     case "serve": {
       configureRuyipagePublicHost(rest);
       const store = new ProfileStore(dbPath);
-      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, join(paths.root, "runtimes"));
+      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, paths.runtimes);
       await launcher.reconcileOrphans();
       if (savedMode.mode !== "cloud") await launcher.certifySurvivors();
       const cloudBrowser = makeCloudBrowser(launcher, store, cloudConnection, pendingSync);
@@ -3022,6 +3046,7 @@ async function main() {
         lifecycleAdmission,
         appConfig,
         paths,
+        storage: effectiveStorage,
         defaultCloudUrl,
         cloudAuth,
         cloudConnection,
@@ -3047,6 +3072,7 @@ async function main() {
         baseUrl: `http://127.0.0.1:${Number(flag(rest, "port") ?? 50400)}`,
         profiles,
         relaunch: has(rest, "relaunch"),
+        headers: localApiHeaders(paths.localApiKey),
         collectLogin: !has(rest, "no-login"),
         onProgress: (r) => writeFileSync(out, JSON.stringify(r, null, 2)),
       });

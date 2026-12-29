@@ -4,10 +4,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  extensionNeedsDeveloperMode,
   installAmoAddon,
+  installExtension,
   installFirefoxAddon,
   installWebStoreExtension,
   isFirefoxAddonId,
+  isWebStoreExtensionId,
+  extensionControlsProxy,
+  manifestRequestsUserScripts,
   parseAmoSlug,
   parseWebStoreExtensionId,
   readManifestName,
@@ -207,4 +212,57 @@ test("an uploaded add-on needs a Mozilla signature and an ID in its manifest", a
   expect(existsSync(installed.loadDir)).toBe(true);
   await expect(installFirefoxAddon(storedZip({ "manifest.json": manifest }), "x", root)).rejects.toThrow(/not signed/);
   await expect(installFirefoxAddon(storedZip({ "manifest.json": "{}", "META-INF/mozilla.rsa": "sig" }), "x", root)).rejects.toThrow(/no ID/);
+});
+
+test("detects local uploads and userScripts manifests for Chromium Developer Mode", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aliasmode-devmode-"));
+  const storeId = "aapbdbdomjkkjkaonfhkkikfgjllcleb";
+  const plainDir = join(root, "plain");
+  const userScriptsDir = join(root, "userscripts");
+  const optionalUserScriptsDir = join(root, "optional-userscripts");
+  mkdirSync(plainDir, { recursive: true });
+  mkdirSync(userScriptsDir, { recursive: true });
+  mkdirSync(optionalUserScriptsDir, { recursive: true });
+  writeFileSync(join(plainDir, "manifest.json"), JSON.stringify({ manifest_version: 3, name: "Plain", version: "1", permissions: ["storage"] }));
+  writeFileSync(join(userScriptsDir, "manifest.json"), "\uFEFF" + JSON.stringify({ manifest_version: 3, name: "Tampermonkey", version: "1", permissions: ["userScripts"] }));
+  writeFileSync(join(optionalUserScriptsDir, "manifest.json"), JSON.stringify({ manifest_version: 3, name: "Optional", version: "1", optional_permissions: ["userScripts"] }));
+
+  expect(isWebStoreExtensionId(storeId)).toBe(true);
+  expect(isWebStoreExtensionId("ext0123456789ab")).toBe(false);
+  expect(manifestRequestsUserScripts(plainDir)).toBe(false);
+  expect(manifestRequestsUserScripts(userScriptsDir)).toBe(true);
+  expect(manifestRequestsUserScripts(optionalUserScriptsDir)).toBe(true);
+  expect(manifestRequestsUserScripts(join(root, "missing"))).toBe(false);
+
+  expect(extensionNeedsDeveloperMode(storeId, plainDir)).toBe(false);
+  expect(extensionNeedsDeveloperMode(storeId, userScriptsDir)).toBe(true);
+  expect(extensionNeedsDeveloperMode(storeId, optionalUserScriptsDir)).toBe(true);
+  expect(extensionNeedsDeveloperMode("ext0123456789ab", plainDir)).toBe(true);
+  expect(extensionNeedsDeveloperMode("uBlock0@raymondhill.net", userScriptsDir)).toBe(false);
+
+  // UTF-8 BOM in manifest.json should still resolve name and allow CRX key injection.
+  expect(readManifestName(userScriptsDir, "Fallback")).toBe("Tampermonkey");
+  const bomCrx = crx2(storedZip({ "manifest.json": "\uFEFF" + JSON.stringify({ manifest_version: 3, name: "BOM Ext", version: "1" }) }));
+  const installed = await installExtension(bomCrx, "extbom00000001", "Fallback", root);
+  expect(installed.name).toBe("BOM Ext");
+  expect(JSON.parse(readFileSync(join(installed.loadDir, "manifest.json"), "utf8")).key)
+    .toBe(Buffer.from(fixturePublicKey).toString("base64"));
+});
+
+
+test("finds the extensions that ask for the proxy permission, unpacked or as a Firefox add-on file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aliasmode-proxyperm-"));
+  const manifest = (fields: object) => JSON.stringify({ manifest_version: 3, name: "x", version: "1", ...fields });
+  const unpacked = (name: string, text: string) => {
+    mkdirSync(join(root, name));
+    writeFileSync(join(root, name, "manifest.json"), text);
+    return join(root, name);
+  };
+  const addon = join(root, "addon.xpi");
+  writeFileSync(addon, storedZip({ "manifest.json": manifest({ permissions: ["proxy"] }) }));
+  expect(await extensionControlsProxy(unpacked("asks", manifest({ permissions: ["proxy"] })))).toBe(true);
+  expect(await extensionControlsProxy(unpacked("optional", manifest({ optional_permissions: ["proxy"] })))).toBe(true);
+  expect(await extensionControlsProxy(unpacked("plain", manifest({ permissions: ["storage"] })))).toBe(false);
+  expect(await extensionControlsProxy(addon)).toBe(true);
+  expect(await extensionControlsProxy(join(root, "missing"))).toBe(false);
 });

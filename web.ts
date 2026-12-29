@@ -24,6 +24,7 @@ import type { CloudBrowserLifecycle } from "./cloud-browser.ts";
 import { helperEnvironment, type McpTunnelLifecycle } from "./mcp-tunnel.ts";
 import type { PendingSyncRuntime } from "./pending-sync.ts";
 import type { StatePaths } from "./paths.ts";
+import type { StorageRuntimeContext } from "./storage-location.ts";
 import {
   handleRequest,
   handleRemoteBrowserControl,
@@ -37,15 +38,18 @@ import {
 import { handleUiRequest, type UiHealthMetadata } from "./ui.ts";
 import { ScriptLibrary, ScriptSupervisor, prefetchPythonFor } from "./scripts.ts";
 import { Scheduler } from "./scheduler.ts";
-import { AgentRunner, InProcessToolSession, McpHelperSession, cloudChat, ownModelChat, spawnMcpHelper } from "./agent-runner.ts";
+import { Synchronizer } from "./synchronizer.ts";
+import { AgentRunner, InProcessToolSession, McpHelperSession, cloudChat, ownModelChat, ownModelList, spawnMcpHelper } from "./agent-runner.ts";
 import { handleTrashRequest } from "./trash.ts";
 import { PythonRuntime } from "./python-runtime.ts";
 import { resolvePlaywrightRuntime } from "./playwright-runtime.ts";
 
 import { exitLocationForEdit, handleUserApi, profileWithEdits, type ProfileRoster } from "./adspower-users.ts";
+import { decodePortableProfile } from "./portable-profile.ts";
 import { localeAfterProxyExit } from "./profile-locale.ts";
 import { proxyUrl } from "./proxy.ts";
 import { CloudProfileEditor } from "./cloud-profile-editor.ts";
+import { localApiKeyRejection } from "./local-api-key.ts";
 import {
   AGENT_CONTROL_MAX_MESSAGE_BYTES,
   AGENT_CONTROL_PATH,
@@ -68,6 +72,7 @@ export interface DashboardServerOptions {
   remote?: RemoteCoordinator | null;
   appConfig?: AppConfigStore;
   paths?: StatePaths;
+  storage?: StorageRuntimeContext;
   defaultCloudUrl?: string;
   cloudAuth?: CloudAuthRuntime;
   cloudConnection?: CloudConnectionRuntime;
@@ -76,8 +81,8 @@ export interface DashboardServerOptions {
   mcpTunnel?: McpTunnelLifecycle;
   port?: number;
   /**
-   * Bind address. Loopback only by default — the dashboard and API are
-   * unauthenticated and can start/stop browsers, so they must not be reachable
+   * Bind address. Loopback only by default — the dashboard is unauthenticated
+   * (the API's key is optional) and can start/stop browsers, so it must not be reachable
    * from other hosts. Remote access is Phase B (VPS behind Tailscale + auth).
    */
   hostname?: string;
@@ -277,6 +282,8 @@ export function serveAutomationApi(opts: DashboardServerOptions) {
       fetch: async (req, server) => {
         const health = automationHealthResponse(req, server.requestIP(req)?.address, opts.remote);
         if (health) return health;
+        const rejected = localApiKeyRejection(req, opts.paths?.localApiKey);
+        if (rejected) return rejected;
         return dispatchWithLifecycleAdmission(req, admission, async () => {
           const cloudError = cloudAutomationError(req, opts);
           if (cloudError) return cloudError;
@@ -294,7 +301,8 @@ export function serveAutomationApi(opts: DashboardServerOptions) {
   }
 }
 
-export function serveDesktopAutomationApi(opts: Omit<DashboardServerOptions, "port">) {
+// `paths` is required so this listener cannot miss the user's Local API key.
+export function serveDesktopAutomationApi(opts: Omit<DashboardServerOptions, "port"> & { paths: StatePaths }) {
   try {
     return serveAutomationApi({ ...opts, port: 50400 });
   } catch {
@@ -324,7 +332,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
   const library = agentNonce && opts.paths ? new ScriptLibrary(opts.paths.root, runtimeMode === "cloud", opts.cloudConnection, opts.defaultCloudUrl) : undefined;
   // The desktop app downloads Python for Python scripts; a source checkout uses python3.
   const python = library && resolvePlaywrightRuntime().kind === "packaged"
-    ? new PythonRuntime(join(opts.paths!.root, "runtimes"), { log })
+    ? new PythonRuntime(opts.paths!.runtimes, { log })
     : undefined;
   const runner = library && agentNonce ? new ScriptSupervisor({
     root: opts.paths!.root, library, launcher, store, admission, python, acquireFirefoxOwner,
@@ -334,6 +342,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
   const automationOpts = { ...opts, scriptBusy };
   const scheduler = library && runner ? new Scheduler({ root: opts.paths!.root, runner, scope: () => library.scope(), isOpen: opts.remote ? undefined : (id) => launcher.certifiedActive(id), log }) : undefined;
   scheduler?.start();
+  const synchronizer = new Synchronizer({ launch: (id) => store.getLaunch(id), log });
   const scripts = library && agentNonce && runner ? { library, nonce: agentNonce, python, runner, scheduler } : undefined;
   // The hub and the in-process host share this object, so they see the runner set here.
   if (scripts) agentControlDeps.scripts = scripts;
@@ -358,6 +367,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
       return client ? cloudChat((body, signal) => client.aiChat(body, signal)) : undefined;
     },
     ownChat: (settings) => ownModelChat(settings),
+    ownModels: (settings) => ownModelList(settings),
+    poolProxies: () => store.listPoolProxies(),
     trash: async (operation, profileIds) => {
       const response = await handleTrashRequest(new Request(`http://127.0.0.1/ui/api/trash${operation === "restore" ? "/restore" : ""}`, {
         method: operation === "restore" ? "POST" : "GET",
@@ -367,6 +378,22 @@ export function serveDashboard(opts: DashboardServerOptions) {
       if (body.ok !== true) throw new Error(String(body.error ?? "Trash request failed"));
       const { ok: _ok, ...result } = body;
       return result;
+    },
+    getProfileSecrets: async (profileId) => {
+      const local = store.getProfile(profileId);
+      const profile = opts.cloudBrowser && opts.cloudConnection?.deviceId()
+        ? await opts.cloudConnection.client.getProfile(profileId)
+          .then((res) => decodePortableProfile(res.payload).profile)
+          .catch(() => local)
+        : local;
+      if (!profile) return null;
+      return {
+        username: profile.username || undefined,
+        password: profile.password || undefined,
+        email: profile.email || undefined,
+        emailPassword: profile.emailPassword || undefined,
+        twofa: profile.twofa || undefined,
+      };
     },
     log,
   }) : undefined;
@@ -400,7 +427,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
     fetch: async (req, server) => {
       const reqUrl = new URL(req.url);
       if ((reqUrl.pathname.startsWith("/ui/api/tray/") || reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/")
-        || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/"))
+        || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/")
+        || reqUrl.pathname === "/ui/api/storage" || reqUrl.pathname.startsWith("/ui/api/storage/"))
         && !isLoopbackAddress(server.requestIP(req)?.address)) {
         return Response.json({ ok: false, error: "loopback access only" }, { status: 403 });
       }
@@ -432,6 +460,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
       // bound beyond loopback, this ingestion route remains local-only.
       const health = automationHealthResponse(req, server.requestIP(req)?.address, opts.remote);
       if (health) return health;
+      const rejected = localApiKeyRejection(req, opts.paths?.localApiKey);
+      if (rejected) return rejected;
       if (opts.cloudBrowser && req.method === "POST" && reqUrl.pathname === "/ui/api/profiles/update-file") {
         // A large batch must retain its result connection until all Cloud writes finish.
         server.timeout(req, 0);
@@ -441,6 +471,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
         const ui = await handleUiRequest(req, launcher, store, opts.remote, {
           appConfig: opts.appConfig,
           paths: opts.paths,
+          storage: opts.storage,
           defaultCloudUrl: opts.defaultCloudUrl,
           cloudAuth: opts.cloudAuth,
           cloudConnection: opts.cloudConnection,
@@ -450,6 +481,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
           health: opts.health,
           scripts,
           agent,
+          synchronizer,
           runtimeMode,
         });
         if (ui) return ui;
@@ -466,6 +498,6 @@ export function serveDashboard(opts: DashboardServerOptions) {
   log(`dashboard + API on http://${hostname}:${server.port}  (UI at /, AliasMode Local API under /api; AdsPower-compatible)`);
   return Object.assign(server, {
     scriptBusy,
-    stopScripts: () => Promise.all([scheduler ? scheduler.shutdown() : scripts?.runner.shutdown(), agent?.shutdown()]).then(() => {}),
+    stopScripts: () => Promise.all([scheduler ? scheduler.shutdown() : scripts?.runner.shutdown(), agent?.shutdown(), synchronizer.stop()]).then(() => {}),
   });
 }

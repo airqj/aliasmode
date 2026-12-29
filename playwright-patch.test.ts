@@ -17,6 +17,9 @@ const chromiumBrowserPath = fileURLToPath(
 const firefoxNetworkPath = fileURLToPath(
   new URL("./node_modules/playwright-core/lib/server/firefox/ffNetworkManager.js", import.meta.url),
 );
+const firefoxPagePath = fileURLToPath(
+  new URL("./node_modules/playwright-core/lib/server/firefox/ffPage.js", import.meta.url),
+);
 
 function transportStats() {
   return (globalThis as any)[transportStatsKey] as {
@@ -120,12 +123,35 @@ describe("Playwright CDP compatibility patch", () => {
       expect(source).toContain("if (!options.name && !options.domain && !options.path)");
     }
     for (const source of [patch, installedChromium]) {
-      expect(source).toContain('browserContextId: this._browserContextId, background: true');
+      expect(source).toContain('browserContextId: this._browserContextId, background: !this._browser.opensPagesInFront');
     }
     expect(installed.match(/(?:this|transport)\._ws\.close\(\)/g)).toHaveLength(1);
   });
 
-  test("creates internal Chromium pages without activating a minimized window", async () => {
+  test("a Firefox event for a removed frame changes nothing", () => {
+    // Before, the first event threw where nobody catches: the worker ended and closed the whole browser.
+    // The second one put the embedded frame in the place of the page's main frame.
+    const { FFPage } = require(firefoxPagePath);
+    const calls: string[] = [];
+    const page = Object.create(FFPage.prototype);
+    Object.assign(page, {
+      _workers: new Map(),
+      _page: { frameManager: {
+        frame: (id: string) => id === "main" ? {} : null,
+        frameCommittedNewDocumentNavigation: (id: string) => { calls.push(`navigated ${id}`); },
+        frameAttached: (id: string, parent?: string) => { calls.push(`attached ${id} to ${parent}`); },
+      } },
+    });
+    page._onNavigationCommitted({ frameId: "removed", url: "https://ad.example/" });
+    page._onFrameAttached({ frameId: "child", parentFrameId: "removed" });
+    expect(calls).toEqual([]);
+    page._onFrameAttached({ frameId: "main" });
+    page._onFrameAttached({ frameId: "child", parentFrameId: "main" });
+    page._onNavigationCommitted({ frameId: "main", url: "https://example.com/" });
+    expect(calls).toEqual(["attached main to undefined", "attached child to main", "navigated main"]);
+  });
+
+  test("creates Chromium pages without activating a minimized window, and in front for scripts and tools", async () => {
     const { CRBrowserContext } = require(chromiumBrowserPath);
     const sent: Array<{ method: string; params: unknown }> = [];
     const page = {};
@@ -148,6 +174,11 @@ describe("Playwright CDP compatibility patch", () => {
       method: "Target.createTarget",
       params: { url: "about:blank", browserContextId: "context-1", background: true },
     }]);
+
+    sent.length = 0;
+    context._browser.opensPagesInFront = true;
+    expect(await CRBrowserContext.prototype.doCreateNewPage.call(context)).toBe(page);
+    expect(sent[0]?.params).toMatchObject({ background: false });
   });
 
   test("attaching to an open tab never emulates its colour scheme, and AliasMode's helpers not its focus", async () => {
@@ -298,4 +329,85 @@ describe("Playwright CDP compatibility patch", () => {
     expect(failed).toEqual(["NS_ERROR_FAILURE", request, false]);
     expect(manager._requests.size).toBe(0);
   });
+});
+
+test("the main frame keeps its session when Chromium shows a page it loaded in advance", () => {
+  const { CRPage } = require(fileURLToPath(new URL("./node_modules/playwright-core/lib/server/chromium/crPage.js", import.meta.url)));
+  const frame = (id: string, parent: unknown) => ({ _id: id, parentFrame: () => parent });
+  const main = frame("new id", null);
+  const page = { _sessions: new Map([["target", "main session"]]), _mainFrameSession: "main session", _page: { frameManager: { mainFrame: () => main } } };
+  expect(CRPage.prototype._sessionForFrame.call(page, frame("child", main))).toBe("main session");
+  expect(() => CRPage.prototype._sessionForFrame.call(page, frame("gone", null))).toThrow("detached");
+});
+
+test("a resize by a script moves the window's edges, and the page keeps its screen and pixel ratio", async () => {
+  // A window with one tab. Its frame takes 8 by 147, and it is never narrower than 508.
+  const window = { width: 1248, height: 972, windowState: "normal" };
+  let emulated: { width: number; height: number } | null = null;
+  const sent: Array<[string, any]> = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch: (request, srv) => srv.upgrade(request) ? undefined : new Response("no", { status: 400 }),
+    websocket: {
+      message(ws, raw) {
+        const { id, method, sessionId, params } = JSON.parse(String(raw));
+        const event = (name: string, body: object) => ws.send(JSON.stringify({ method: name, params: body, sessionId }));
+        const context = (contextId: number, name: string) => event("Runtime.executionContextCreated", { context: {
+          id: contextId, uniqueId: String(contextId), origin: "", name, auxData: { frameId: "tab", isDefault: !name, type: name ? "isolated" : "default" },
+        } });
+        if (/^Browser\.setWindowBounds$|DeviceMetricsOverride$/.test(method)) sent.push([method, params?.bounds ?? params ?? {}]);
+        if (method === "Emulation.setDeviceMetricsOverride") emulated = params;
+        if (method === "Emulation.clearDeviceMetricsOverride") emulated = null;
+        if (method === "Browser.setWindowBounds") {
+          Object.assign(window, params.bounds);
+          window.width = Math.max(window.width, 508);
+        }
+        const answers: Record<string, () => object> = {
+          "Browser.getVersion": () => ({ product: "Chrome/159.0.0.0", userAgent: "Chrome/159.0.0.0" }),
+          "Page.getFrameTree": () => ({ frameTree: { frame: { id: "tab", loaderId: "load", url: "https://example.com/", securityOrigin: "https://example.com", mimeType: "text/html" } } }),
+          "Browser.getWindowForTarget": () => ({ windowId: 1, bounds: { left: 0, top: 0, ...window } }),
+          "Runtime.evaluate": () => ({ result: { type: "object", objectId: "utility script" } }),
+          // The page's size, in Playwright's own form of an array.
+          "Runtime.callFunctionOn": () => ({ result: { type: "object", value: { id: 1, a: emulated ? [emulated.width, emulated.height] : [window.width - 8, window.height - 147] } } }),
+        };
+        ws.send(JSON.stringify({ id, result: answers[method]?.() ?? {}, ...(sessionId ? { sessionId } : {}) }));
+        if (method === "Runtime.enable") context(1, "");
+        if (method === "Page.createIsolatedWorld") context(2, params.worldName);
+        if (method === "Target.setAutoAttach" && !sessionId) {
+          ws.send(JSON.stringify({ method: "Target.attachedToTarget", params: {
+            sessionId: "tab-session",
+            targetInfo: { targetId: "tab", type: "page", title: "", url: "https://example.com/", attached: true, canAccessOpener: false, browserContextId: "default" },
+            waitingForDebugger: false,
+          } }));
+        }
+      },
+    },
+  });
+  const { chromium } = require("playwright-core");
+  try {
+    const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${server.port}/devtools/browser/test`, { timeout: 5_000 });
+    const page = browser.contexts()[0].pages()[0];
+    await page.setViewportSize({ width: 1100, height: 700 });
+    expect(sent).toEqual([["Browser.setWindowBounds", { width: 1108, height: 847 }]]);
+
+    // No window is this narrow: the page's size is emulated, but no screen and no pixel ratio.
+    sent.length = 0;
+    await page.setViewportSize({ width: 375, height: 812 });
+    expect(sent.map(([method]) => method)).toEqual(["Browser.setWindowBounds", "Emulation.setDeviceMetricsOverride"]);
+    expect(sent[1]?.[1]).toMatchObject({ width: 375, height: 812, mobile: false, deviceScaleFactor: 0 });
+    expect(sent[1]?.[1]).not.toHaveProperty("screenWidth");
+    expect(sent[1]?.[1]).not.toHaveProperty("screenHeight");
+
+    // The next size that fits ends that. A minimized window stays minimized.
+    sent.length = 0;
+    await page.setViewportSize({ width: 900, height: 600 });
+    expect(sent).toEqual([["Emulation.clearDeviceMetricsOverride", {}], ["Browser.setWindowBounds", { width: 908, height: 747 }]]);
+    sent.length = 0;
+    window.windowState = "minimized";
+    await page.setViewportSize({ width: 1000, height: 650 });
+    expect(sent.map(([method]) => method)).toEqual(["Emulation.setDeviceMetricsOverride"]);
+    await browser.close();
+  } finally {
+    server.stop(true);
+  }
 });

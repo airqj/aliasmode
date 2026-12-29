@@ -18,6 +18,11 @@ const WEB_STORE_PRODUCT_VERSION = "9999.0.0.0";
 
 export type ExtensionFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+/** True when `id` is a 32-character Chrome Web Store extension ID (`[a-p]{32}`). */
+export function isWebStoreExtensionId(id: string): boolean {
+  return EXTENSION_ID.test(id);
+}
+
 /** Extract an extension ID from a bare ID or an official Chrome Web Store detail URL. */
 export function parseWebStoreExtensionId(source: string): string {
   const value = source.trim();
@@ -71,7 +76,7 @@ export function findManifestDir(root: string): string | null {
 /** Read the extension's display name from its manifest, falling back to `fallback`. */
 export function readManifestName(dir: string, fallback: string): string {
   try {
-    const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+    const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8").replace(/^\uFEFF/, ""));
     const name = typeof manifest.name === "string" ? manifest.name.trim() : "";
     if (name && !name.startsWith("__MSG_")) return name;
     const messageKey = /^__MSG_(.+)__$/.exec(name)?.[1];
@@ -85,6 +90,44 @@ export function readManifestName(dir: string, fallback: string): string {
     }
   } catch {}
   return fallback;
+}
+
+function asksFor(manifest: any, permission: string): boolean {
+  return ["permissions", "optional_permissions"].some((field) => Array.isArray(manifest?.[field]) && manifest[field].includes(permission));
+}
+
+/** True when the unpacked extension's manifest declares the `userScripts` permission. */
+export function manifestRequestsUserScripts(dir: string): boolean {
+  try {
+    return asksFor(JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8").replace(/^\uFEFF/, "")), "userScripts");
+  } catch {}
+  return false;
+}
+
+/**
+ * True when the manifest asks for the `proxy` permission: the extension can then choose where the
+ * browser's traffic goes. `loadDir` is an unpacked extension, or a Firefox add-on file.
+ */
+export async function extensionControlsProxy(loadDir: string): Promise<boolean> {
+  try {
+    let text = "";
+    if (loadDir.endsWith(".xpi")) {
+      for await (const entry of zipEntries(readFileSync(loadDir))) {
+        if (entry.name === "manifest.json") text = new TextDecoder().decode(await entry.bytes());
+      }
+    } else text = readFileSync(join(loadDir, "manifest.json"), "utf8");
+    return asksFor(JSON.parse(text.replace(/^\uFEFF/, "")), "proxy");
+  } catch {}
+  return false;
+}
+
+/**
+ * True when an assigned Chromium extension should enable Developer Mode in the profile:
+ * any local/file-uploaded (non-Chrome-Web-Store) extension, or any extension requesting `userScripts`.
+ */
+export function extensionNeedsDeveloperMode(id: string, loadDir: string): boolean {
+  if (isFirefoxAddonId(id)) return false;
+  return !isWebStoreExtensionId(id) || manifestRequestsUserScripts(loadDir);
 }
 
 export interface InstalledExtension {
@@ -113,7 +156,7 @@ export async function installExtension(
     if (!loadDir) throw new Error("no manifest.json found in the uploaded extension");
     if (archive.manifestKey) {
       const manifestPath = join(loadDir, "manifest.json");
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8").replace(/^\uFEFF/, ""));
       manifest.key = archive.manifestKey;
       writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
     }

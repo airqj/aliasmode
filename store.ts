@@ -195,6 +195,21 @@ export class ProfileStore {
         country TEXT,
         checked_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS proxy_exits (
+        proxy_id TEXT PRIMARY KEY,
+        country TEXT NOT NULL,
+        ip TEXT,
+        previous TEXT,
+        rotating INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS proxy_links (
+        proxy_id TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        owner TEXT NOT NULL DEFAULT ''
+      );
+      -- The countries that earlier checks saved are the last known ones.
+      INSERT OR IGNORE INTO proxy_exits (proxy_id, country, ip)
+        SELECT proxy_id, upper(country), ip FROM proxy_checks WHERE country <> '';
       CREATE TABLE IF NOT EXISTS proxy_check_profiles (
         profile_id TEXT PRIMARY KEY,
         proxy_id TEXT NOT NULL
@@ -216,6 +231,7 @@ export class ProfileStore {
       "display_scale REAL NOT NULL DEFAULT 0",
       "block_media INTEGER NOT NULL DEFAULT 0",
       "identity_json TEXT NOT NULL DEFAULT ''",
+      "notes TEXT",
     ]) {
       try {
         this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
@@ -293,7 +309,7 @@ export class ProfileStore {
     // Migrations for stores predating the AdsPower-parity bookkeeping columns
     // (created_at: profile creation; last_open_at: most recent launch). Both
     // surface through the AdsPower /api/v1/user/list facade.
-    for (const col of ["created_at INTEGER NOT NULL DEFAULT 0", "last_open_at INTEGER NOT NULL DEFAULT 0"]) {
+    for (const col of ["created_at INTEGER NOT NULL DEFAULT 0", "last_open_at INTEGER NOT NULL DEFAULT 0", "cloud_version INTEGER", "ip_check_proxy TEXT"]) {
       try {
         this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
       } catch {
@@ -384,15 +400,15 @@ export class ProfileStore {
     this.db
       .query(
         `INSERT INTO profiles
-           (id, engine, chromium_runtime, hardware_json, firefox_config_json, acc_id, name, "group", platform, username, password, email, email_password, twofa, proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone, timezone_manual, locale_manual, block_media, locale,
+           (id, engine, chromium_runtime, hardware_json, firefox_config_json, acc_id, name, "group", platform, username, password, email, email_password, twofa, proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone, timezone_manual, locale_manual, block_media, notes, locale,
             screen_width, screen_height, fingerprint_seed, platform_os, fp_observed_json, fp_expected_json, fp_verdict_json, cookies_json, seeded, created_at)
          -- fp_verdict_json is literal '': a verdict is a COMPUTED fact, written
          -- only by saveObservedFingerprint from a real measurement. If a caller
          -- could supply one, an import could hand itself a "verified" badge and
          -- the badge would mean nothing.
-         VALUES ($id,$engine,$chromiumRuntime,$hardware,$firefox,$acc,$name,$group,$platform,$user,$pass,$email,$emailPass,$twofa,$proxy,$proxyError,$ext,$tags,$customNo,$ua,$tz,$tzManual,$localeManual,$blockMedia,$locale,$w,$h,$seed,$platformOs,$fpObserved,$fpExpected,'',$cookies,$seeded,$created)
+         VALUES ($id,$engine,$chromiumRuntime,$hardware,$firefox,$acc,$name,$group,$platform,$user,$pass,$email,$emailPass,$twofa,$proxy,$proxyError,$ext,$tags,$customNo,$ua,$tz,$tzManual,$localeManual,$blockMedia,$notes,$locale,$w,$h,$seed,$platformOs,$fpObserved,$fpExpected,'',$cookies,$seeded,$created)
          ON CONFLICT(id) DO UPDATE SET
-           engine=$engine, firefox_config_json=$firefox, hardware_json=$hardware, timezone_manual=$tzManual, locale_manual=$localeManual, block_media=$blockMedia,
+           engine=$engine, firefox_config_json=$firefox, hardware_json=$hardware, timezone_manual=$tzManual, locale_manual=$localeManual, block_media=$blockMedia, notes=$notes,
            acc_id=$acc, name=$name, "group"=$group, platform=$platform, username=$user, password=$pass,
            email=$email, email_password=$emailPass, twofa=$twofa,
            -- An unrelated edit to a quarantined profile must preserve the raw
@@ -458,6 +474,7 @@ export class ProfileStore {
         $tzManual: p.timezoneManual ? 1 : 0,
         $localeManual: p.localeManual ? 1 : 0,
         $blockMedia: p.blockMedia ? 1 : 0,
+        $notes: p.notes ?? null,
         $locale: p.locale ?? "",
         $w: p.screenWidth,
         $h: p.screenHeight,
@@ -491,7 +508,7 @@ export class ProfileStore {
     this.transaction(() => {
       this.db.query(
         `UPDATE profiles SET session_json = '', session_restore_pending = 0, cookies_json = '[]', pending_cookies_json = '[]',
-           seeded = 0, display_scale = 0, hardware_json = '', identity_json = '', fp_observed_json = '', fp_expected_json = '', fp_verdict_json = ''
+           seeded = 0, display_scale = 0, hardware_json = '', identity_json = '', fp_observed_json = '', fp_expected_json = '', fp_verdict_json = '', cloud_version = NULL
          WHERE id = ?`,
       ).run(p.id);
       this.upsertProfile(p);
@@ -503,9 +520,29 @@ export class ProfileStore {
     return !!this.db.query(`SELECT 1 FROM profiles WHERE lower(id) = lower(?) AND id <> ?`).get(id, id);
   }
 
-  /** Pins the display scale a Chromium 155 profile's pages draw at. */
-  setDisplayScale(id: string, scale: number): void {
-    this.db.query("UPDATE profiles SET display_scale = ? WHERE id = ?").run(scale, id);
+  /** The proxy (proxyId) of the last open that could show the IP check page; null before the first one. */
+  ipCheckProxy(id: string): string | null {
+    return this.db.query<{ proxy: string | null }, [string]>("SELECT ip_check_proxy AS proxy FROM profiles WHERE id = ?").get(id)?.proxy ?? null;
+  }
+
+  setIpCheckProxy(id: string, proxy: string): void {
+    this.db.query("UPDATE profiles SET ip_check_proxy = ? WHERE id = ?").run(proxy, id);
+  }
+
+  /** Pins (or clears, on an authoritative Cloud restore) the display scale a Chromium 155 profile's pages draw at. */
+  setDisplayScale(id: string, scale: number | undefined): void {
+    this.db.query("UPDATE profiles SET display_scale = ? WHERE id = ?").run(scale ?? 0, id);
+  }
+
+  /** Authoritative restores may set or clear stored Chromium identity metadata. */
+  setIdentity(id: string, identity: Profile["identity"]): void {
+    const normalized = normalizeProfileIdentity(identity);
+    this.db.query("UPDATE profiles SET identity_json = ? WHERE id = ?").run(normalized ? JSON.stringify(normalized) : "", id);
+  }
+
+  /** Records the Cloud profile version mirrored in this local cache row, so restarts detect remote edits. */
+  setCloudVersion(id: string, version: number | null): void {
+    this.db.query("UPDATE profiles SET cloud_version = ? WHERE id = ?").run(version, id);
   }
 
   /** Explicit edits and authoritative restores may clear stored hardware; the engine then chooses. */
@@ -566,18 +603,20 @@ export class ProfileStore {
   }
 
   /** What a Cloud roster row shows from the local copy, read in one query without parsing whole profiles. */
-  listRosterFields(): Map<string, Pick<Profile, "engine" | "chromiumRuntime" | "proxy" | "proxyError">> {
+  listRosterFields(): Map<string, Pick<Profile, "engine" | "chromiumRuntime" | "proxy" | "proxyError"> & { serial: number; cloudVersion?: number }> {
     const rows = this.db.query<any, []>(
-      `SELECT id, engine, chromium_runtime, proxy_json, proxy_error FROM profiles WHERE trashed_at = 0`,
+      `SELECT rowid AS serial, id, engine, chromium_runtime, proxy_json, proxy_error, cloud_version FROM profiles WHERE trashed_at = 0`,
     ).all();
     return new Map(rows.map((row) => {
       const engine = storedProfileEngine(row.engine);
       const stored = readStoredProxy(row.proxy_json, row.proxy_error);
       return [row.id, {
+        serial: row.serial,
         engine,
         ...(engine === "chromium" && row.chromium_runtime === "aliasmode" ? { chromiumRuntime: "aliasmode" as const } : {}),
         proxy: stored.proxy,
         ...(stored.error ? { proxyError: stored.error } : {}),
+        ...(typeof row.cloud_version === "number" ? { cloudVersion: row.cloud_version } : {}),
       }];
     }));
   }
@@ -994,17 +1033,87 @@ export class ProfileStore {
 
   /** Drops the results of proxies that are gone. */
   keepProxyChecks(ids: ReadonlySet<string>): void {
-    const gone = this.db.query<{ id: string }, []>(`SELECT proxy_id AS id FROM proxy_checks`).all().filter((row) => !ids.has(row.id));
-    if (!gone.length) return;
-    this.transaction(() => { for (const row of gone) this.db.query(`DELETE FROM proxy_checks WHERE proxy_id = ?`).run(row.id); })();
+    for (const table of ["proxy_checks", "proxy_exits"]) {
+      const gone = this.db.query<{ id: string }, []>(`SELECT proxy_id AS id FROM ${table}`).all().filter((row) => !ids.has(row.id));
+      if (!gone.length) continue;
+      this.transaction(() => { for (const row of gone) this.db.query(`DELETE FROM ${table} WHERE proxy_id = ?`).run(row.id); })();
+    }
   }
 
-  /** Which proxy each Cloud profile had at the last listing. Local profiles need no such record. */
-  setProxyCheckProfiles(proxies: ReadonlyMap<string, string>): void {
-    this.transaction(() => {
-      this.db.query(`DELETE FROM proxy_check_profiles`).run();
-      for (const [profileId, id] of proxies) this.db.query(`INSERT INTO proxy_check_profiles (profile_id, proxy_id) VALUES (?,?)`).run(profileId, id);
-    })();
+  /**
+   * Keeps the last known exit country of a proxy, and the country before a change until the user
+   * dismisses it or it returns. The same exit address is the same exit: lookup services can name
+   * different countries for one address. `rotating` comes from a check; without it, or from a check with
+   * one answer only, the last one stays.
+   */
+  noteProxyExit(id: string, exit: { country?: string; ip?: string; rotating?: boolean; successes?: number }): void {
+    const row = this.db
+      .query<{ country: string; ip: string | null; previous: string | null; rotating: number }, [string]>(
+        `SELECT country, ip, previous, rotating FROM proxy_exits WHERE proxy_id = ?`,
+      )
+      .get(id);
+    const found = exit.country?.toUpperCase();
+    const country = row && exit.ip && exit.ip === row.ip ? row.country : found ?? row?.country;
+    if (!country) return;
+    // One answer is one address: it cannot show that a proxy does not rotate.
+    const rotating = (exit.successes === 1 ? undefined : exit.rotating) ?? row?.rotating === 1;
+    let previous = row?.previous ?? null;
+    if (row && country !== row.country) previous = country === previous ? null : previous ?? row.country;
+    this.db
+      .query(`INSERT OR REPLACE INTO proxy_exits (proxy_id, country, ip, previous, rotating) VALUES (?,?,?,?,?)`)
+      // The kept address is the one the kept country belongs to: an answer without a country changes neither.
+      .run(id, country, (found ? exit.ip : row?.ip) ?? null, rotating ? null : previous, rotating ? 1 : 0);
+  }
+
+  /** Proxies whose exit country changed and whose warning the user has not dismissed. */
+  listProxyCountryChanges(): Map<string, { from: string; to: string }> {
+    const rows = this.db
+      .query<{ id: string; from: string; to: string }, []>(`SELECT proxy_id AS id, previous AS "from", country AS "to" FROM proxy_exits WHERE previous IS NOT NULL`)
+      .all();
+    return new Map(rows.map((row) => [row.id, { from: row.from, to: row.to }]));
+  }
+
+  dismissProxyCountryChange(id: string): void {
+    this.db.query(`UPDATE proxy_exits SET previous = NULL WHERE proxy_id = ?`).run(id);
+  }
+
+  /** The provider link that gives a proxy a new IP, or "". It can hold a token: treat it like the proxy password. */
+  getProxyLink(id: string): string {
+    return this.db.query<{ url: string }, [string]>(`SELECT url FROM proxy_links WHERE proxy_id = ?`).get(id)?.url ?? "";
+  }
+
+  /** An empty link removes it. `owner` is the Cloud account it was saved in, or "" for this computer alone. */
+  setProxyLink(id: string, url: string, owner = ""): void {
+    if (url) this.db.query(`INSERT OR REPLACE INTO proxy_links (proxy_id, url, owner) VALUES (?,?,?)`).run(id, url, owner);
+    else this.db.query(`DELETE FROM proxy_links WHERE proxy_id = ?`).run(id);
+  }
+
+  listProxyLinkIds(owner?: string): string[] {
+    return this.db.query<{ id: string; owner: string }, []>(`SELECT proxy_id AS id, owner FROM proxy_links`).all()
+      .filter((row) => owner === undefined || row.owner === owner).map((row) => row.id);
+  }
+
+  /** The proxies of the profiles stored here, also those in Trash. `localOnly` leaves out copies of Cloud profiles. */
+  listStoredProxies(localOnly: boolean): ProxySpec[] {
+    return this.db.query<any, []>(`SELECT proxy_json, proxy_error FROM profiles${localOnly ? " WHERE cloud_version IS NULL" : ""}`).all()
+      .flatMap((row) => {
+        const { proxy, error } = readStoredProxy(row.proxy_json, row.proxy_error);
+        return proxy && !error ? [proxy] : [];
+      });
+  }
+
+  /** The proxy of one Cloud profile as this app just saw or saved it, so its marks show before the next listing. */
+  setProxyCheckProfile(profileId: string, proxyId: string | undefined): void {
+    if (proxyId) this.db.query(`INSERT OR REPLACE INTO proxy_check_profiles (profile_id, proxy_id) VALUES (?,?)`).run(profileId, proxyId);
+    else this.db.query(`DELETE FROM proxy_check_profiles WHERE profile_id = ?`).run(profileId);
+  }
+
+  /**
+   * Which proxy each Cloud profile had when it was last listed. Local profiles need no such record.
+   * A profile that a listing leaves out keeps its record: Cloud does not list the profiles in Trash.
+   */
+  setProxyCheckProfiles(proxies: ReadonlyMap<string, string | undefined>): void {
+    this.transaction(() => { for (const [profileId, id] of proxies) this.setProxyCheckProfile(profileId, id); })();
   }
 
   listProxyCheckProfiles(): Map<string, string> {
@@ -1281,6 +1390,7 @@ function rowToProfile(row: any): Profile {
     ...(row.timezone_manual ? { timezoneManual: true } : {}),
     ...(row.locale_manual ? { localeManual: true } : {}),
     ...(row.block_media ? { blockMedia: true as const } : {}),
+    ...(typeof row.notes === "string" ? { notes: row.notes } : {}),
     ...(row.display_scale >= 1 ? { displayScale: row.display_scale } : {}),
     ...(row.locale ? { locale: row.locale } : {}),
     screenWidth: row.screen_width ?? 1920,

@@ -118,7 +118,7 @@
 .proxy-exit { display: inline-flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%; }
 .proxy-exit .tools-mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proxy-country { flex: 0 0 auto; padding: 1px 5px; border-radius: var(--r-xs); color: var(--ink-soft); background: var(--surface-hover); font-size: 10px; font-weight: 600; letter-spacing: .03em; }
-.proxy-page .proxy-list-table .proxy-row-actions { width: 84px; padding-left: 0; text-align: right; white-space: nowrap; }
+.proxy-page .proxy-list-table .proxy-row-actions { width: 140px; padding-left: 0; text-align: right; white-space: nowrap; }
 .proxy-page .proxy-list-table tr.is-selected td { background: var(--accent-soft); }
 .proxy-page .proxy-list-table td small { margin-top: 3px; font-size: 11px; }
 .proxy-addr { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
@@ -482,5 +482,7 @@ button.navbuy { padding: 0; border: 0; background: none; cursor: pointer; }
 .store-replace-pick { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--ink-soft); font-size: 12.5px; }
 .store-replace-pick .select { height: 28px; max-width: 220px; padding-top: 0; padding-bottom: 0; font-size: 12.5px; }
 .store-replace > .btn { flex: 0 0 auto; }
-.store-tab-problems, .navitem .cnt.problems { display: inline-grid; place-items: center; min-width: 18px; height: 18px; margin-left: 7px; padding: 0 5px; color: #fff; background: var(--danger); border-radius: var(--r-pill); font-size: 10.5px; font-weight: 650; font-variant-numeric: tabular-nums; }
+/* A quiet count like the others in the menu; the small dot says that these proxies need a look. */
+.store-tab-problems, .navitem .cnt.problems { display: inline-flex; align-items: center; gap: 5px; margin-left: 8px; padding: 0; color: var(--muted); font-size: 11.5px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.store-tab-problems::before, .navitem .cnt.problems::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--warn); }
 @media (max-width: 720px) { .store-replace { flex-wrap: wrap; } }

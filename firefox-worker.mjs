@@ -100,6 +100,7 @@ async function readConfig() {
     || !validConfig(input.config)
     || (input.prefs !== undefined && !validConfig(input.prefs))
     || (input.fontconfigFile !== undefined && (typeof input.fontconfigFile !== "string" || !input.fontconfigFile))
+    || (input.timezone !== undefined && (typeof input.timezone !== "string" || !input.timezone))
     || !input.owner || !isLoopbackEndpoint(input.owner.endpoint)
     || typeof input.owner.token !== "string" || !input.owner.token
     || typeof input.owner.generation !== "string" || !input.owner.generation
@@ -320,6 +321,7 @@ async function launchOwner(input) {
   camouEnvironment(input.config, input.prefs);
   // Firefox reads its font settings through fontconfig, from this file in every process.
   if (input.fontconfigFile) process.env.FONTCONFIG_FILE = input.fontconfigFile;
+  if (input.timezone) process.env.TZ = input.timezone;
   process.env.ALIASMODE_FIREFOX_SESSION_GENERATION = input.sessionGeneration ?? input.owner.generation;
   let runtime;
   try { runtime = await import(pathToFileURL(join(ROOT, "node_modules", "playwright-core", "index.mjs")).href); } catch { throw typed("runtime_unavailable"); }
@@ -327,8 +329,9 @@ async function launchOwner(input) {
   await waitForProfileUnlocked(input.userDataDir);
   try {
     return await runtime.firefox.launchPersistentContext(input.userDataDir, firefoxLaunchOptions(input));
-  } catch {
-    throw typed("operation_failed");
+  } catch (error) {
+    const lines = String(error?.message ?? error).split("\n").map((line) => line.trim()).filter((line) => line && !line.includes("<launching>"));
+    throw Object.assign(typed("operation_failed"), { reason: [lines[0], ...lines.slice(1).slice(-4)].join("\n") });
   }
 }
 
@@ -369,6 +372,7 @@ async function run() {
   const hasPages = trackFirefoxPages(context);
   saveFirefoxDownloads(context);
   let official;
+  let sync;
   let closed = false;
   let closing = false;
   let queue = Promise.resolve();
@@ -490,6 +494,10 @@ async function run() {
       }
     }
     if (name === "close") return null;
+    if (name === "synchronize") {
+      sync ??= (await import("./synchronizer-worker.mjs")).createSyncOwner(context);
+      return sync.handle(payload);
+    }
     if (name === "status") return {
       generation: input.owner.generation,
       directory: input.userDataDir,
@@ -552,10 +560,12 @@ async function run() {
         const requestValue = await readRequest(request);
         // status only reads memory. Behind a capture (up to minutes) it timed out, and a running
         // browser read as gone. Every other operation runs one at a time.
-        const runOperation = requestValue.operation === "status"
+        // The synchronizer's requests wait for the user's next action and must not hold up the rest.
+        const direct = requestValue.operation === "status" || requestValue.operation === "synchronize";
+        const runOperation = direct
           ? operation(requestValue.operation, requestValue.payload)
           : queue.then(() => operation(requestValue.operation, requestValue.payload));
-        if (requestValue.operation !== "status") queue = runOperation.catch(() => {});
+        if (!direct) queue = runOperation.catch(() => {});
         const result = await runOperation;
         if (requestValue.operation === "close") {
           await stopContext();
@@ -572,16 +582,26 @@ async function run() {
   });
   const address = new URL(input.owner.endpoint);
   try {
-    await new Promise((resolve, reject) => {
+    const listen = (port) => new Promise((resolve, reject) => {
       server.once("error", reject);
-      server.listen(Number(address.port), address.hostname, resolve);
+      server.listen(port, address.hostname, () => { server.off("error", reject); resolve(); });
     });
+    await listen(Number(address.port)).catch((error) => {
+      if (error?.code !== "EADDRINUSE" && error?.code !== "EACCES") throw error;
+      return listen(0);
+    });
+    address.port = String(server.address().port);
   } catch (error) {
     await context.close().catch(() => {});
     throw error;
   }
-  const ready = { version: VERSION, ok: true, result: { endpoint: input.owner.endpoint, pid: process.pid, browserPid, generation: input.owner.generation } };
+  const ready = { version: VERSION, ok: true, result: { endpoint: address.href, pid: process.pid, browserPid, generation: input.owner.generation } };
   process.stdout.write(`${JSON.stringify(ready)}\n`);
+  // An error nobody caught ends Node, and Firefox with it. The user's open browser is worth more than
+  // one lost driver event: keep both, and leave the reason for the app's log.
+  const keepOpen = (error) => console.error(`kept Firefox open after: ${String(error?.stack ?? error).split("\n").slice(0, 3).join("\n")}`);
+  process.on("uncaughtException", keepOpen);
+  process.on("unhandledRejection", keepOpen);
   browser?.once?.("disconnected", () => { if (!closing) void shutdown(); });
   context.once?.("close", () => { if (!closing) void shutdown(); });
 }
@@ -591,6 +611,8 @@ if (process.argv.some((argument) => argument.startsWith("--aliasmode-firefox-own
     await run();
   } catch (error) {
     const code = ERROR_MESSAGES[error?.code] ? error.code : "operation_failed";
+    // The app logs stderr's last lines when the worker ends. Without this, a failed start has no reason there.
+    console.error(error?.reason ?? String(error?.stack ?? error).split("\n").slice(0, 3).join("\n"));
     process.stdout.write(`${JSON.stringify({ version: VERSION, ok: false, error: { code, message: ERROR_MESSAGES[code] } })}\n`);
     process.exitCode = 1;
   }
