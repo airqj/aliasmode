@@ -26,3 +26,24 @@ test.skipIf(process.platform !== "darwin")("it refuses a missing build before to
   expect(result.stderr).toContain("no built app at /nonexistent/AliasMode.app");
   expect(result.stderr).toContain("bun run desktop:build:macos");
 });
+
+test("the local rebuild script builds only the .app and delegates the replacement", () => {
+  const builder = read("scripts/build-and-install-macos.sh");
+  const scripts = JSON.parse(read("package.json")).scripts as Record<string, string>;
+
+  expect(scripts["desktop:rebuild:macos"]).toContain("scripts/build-and-install-macos.sh");
+  expect(builder).toContain("bun install --frozen-lockfile");
+  expect(builder).toContain("bun run desktop:prepare:macos");
+  expect(builder).toContain("bun x tauri build --bundles app");
+  // The .app is enough for local replacement; skip the DMG step that can stall locally.
+  expect(builder).not.toContain("app,dmg");
+  expect(builder).toContain('built_app="$root/src-tauri/target/release/bundle/macos/AliasMode.app"');
+  expect(builder).toContain('exec bash "$root/scripts/install-macos-build.sh" --app "$built_app"');
+});
+
+test("the local rebuild script exposes help without starting a build", () => {
+  const result = spawnSync("bash", [join(import.meta.dir, "build-and-install-macos.sh"), "--help"], { encoding: "utf8" });
+  expect(result.status).toBe(0);
+  expect(result.stdout).toContain("--skip-deps");
+  expect(result.stdout).toContain("--no-install");
+});
