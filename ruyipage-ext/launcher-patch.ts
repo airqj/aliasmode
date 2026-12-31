@@ -53,7 +53,7 @@ export interface RuyipageRunnerHooks {
   waitReady: (pid: number, port: number, timeoutMs: number) => Promise<void>;
   isProcessAlive: (pid: number, userDataDir: string, port: number) => Promise<boolean>;
   stopProcess: (pid: number, userDataDir: string) => Promise<boolean>;
-  syncUserJs: (userDataDir: string, proxy: ProxySpec | null) => void;
+  syncUserJs: (userDataDir: string, proxy: ProxySpec | null, opts?: { blockMedia?: boolean }) => void;
   syncFirefoxAddons: (
     store: ProfileStore,
     profile: Profile,
@@ -269,7 +269,7 @@ export function wrapLauncherWithRuyipage(
         relays.set(id, relay);
       }
       runner.syncFirefoxAddons(store, profile, dir, log);
-      runner.syncUserJs(dir, effectiveRuyipageProxy(profile.proxy, relay));
+      runner.syncUserJs(dir, effectiveRuyipageProxy(profile.proxy, relay), { blockMedia: !!profile.blockMedia });
 
       const binary = runner.resolveBinary();
       const launchArgs = buildRuyipageLaunchArgs({

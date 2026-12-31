@@ -346,6 +346,8 @@ const MANAGED_PREFS = [
   "media.peerconnection.ice.no_host",
   "dom.file.createInChild",
   "permissions.default.geo",
+  "permissions.default.image",
+  "media.autoplay.default",
   "extensions.autoDisableScopes",
   "extensions.enabledScopes",
   "extensions.startupScanScopes",
@@ -355,8 +357,12 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Merge the proxy prefs we own into an existing user.js, keeping every other line intact. */
-export function mergeUserJs(existing: string, effectiveProxy: ProxySpec | null): string {
+export interface RuyipageUserJsOptions {
+  blockMedia?: boolean;
+}
+
+/** Merge the proxy and runtime prefs we own into an existing user.js, keeping every other line intact. */
+export function mergeUserJs(existing: string, effectiveProxy: ProxySpec | null, opts?: RuyipageUserJsOptions): string {
   const managed = new Set(MANAGED_PREFS);
   const kept: string[] = [];
   for (const line of String(existing ?? "").split(/\r?\n/)) {
@@ -395,6 +401,10 @@ export function mergeUserJs(existing: string, effectiveProxy: ProxySpec | null):
   pref("dom.file.createInChild", "true");
   // XHS 发布页上传图片后会请求定位；直接拒绝，避免弹出 Firefox 权限门牌。
   pref("permissions.default.geo", "2");
+  // 节省代理流量：开关两边都显式写入，避免 Firefox 把旧值固化进 prefs.js 后无法恢复。
+  const blockMedia = Boolean(opts?.blockMedia);
+  pref("permissions.default.image", blockMedia ? "2" : "1");
+  pref("media.autoplay.default", blockMedia ? "5" : "0");
   // 允许 Firefox 自动启用通过 <profile>/extensions/<id>.xpi 同步的已签名扩展（含存量迁移 profile 首次启动）。
   pref("extensions.autoDisableScopes", "0");
   pref("extensions.enabledScopes", "15");
@@ -402,10 +412,10 @@ export function mergeUserJs(existing: string, effectiveProxy: ProxySpec | null):
   return `${[...kept, ...(kept.length ? [""] : []), ...added].join("\n")}\n`;
 }
 
-export function syncRuyipageUserJs(userDataDir: string, effectiveProxy: ProxySpec | null): void {
+export function syncRuyipageUserJs(userDataDir: string, effectiveProxy: ProxySpec | null, opts?: RuyipageUserJsOptions): void {
   const path = join(userDataDir, "user.js");
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
-  writeFileAtomic(path, mergeUserJs(existing, effectiveProxy));
+  writeFileAtomic(path, mergeUserJs(existing, effectiveProxy, opts));
 }
 
 /** Strip CLI flags owned by RuyiPage or unsupported by Firefox 161 so both launch and in-flight coalescing agree. */

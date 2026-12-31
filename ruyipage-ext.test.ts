@@ -119,6 +119,29 @@ test("mergeUserJs keeps user prefs, replaces proxy block and adds file upload pr
   expect(socks).toContain('user_pref("network.proxy.socks_remote_dns", true);');
 });
 
+test("mergeUserJs explicitly toggles blockMedia prefs on and back to defaults", () => {
+  const existing = [
+    'user_pref("browser.startup.homepage", "about:blank");',
+    'user_pref("permissions.default.image", 3);',
+    'user_pref("media.autoplay.default", 1);',
+  ].join("\n");
+
+  const blocked = mergeUserJs(existing, null, { blockMedia: true });
+  expect(blocked).toContain('user_pref("browser.startup.homepage", "about:blank");');
+  expect(blocked).toContain('user_pref("permissions.default.image", 2);');
+  expect(blocked).toContain('user_pref("media.autoplay.default", 5);');
+  expect(blocked.match(/permissions\.default\.image/g)?.length).toBe(1);
+  expect(blocked.match(/media\.autoplay\.default/g)?.length).toBe(1);
+  expect(mergeUserJs(blocked, null, { blockMedia: true })).toBe(blocked);
+
+  const restored = mergeUserJs(blocked, null, { blockMedia: false });
+  expect(restored).toContain('user_pref("permissions.default.image", 1);');
+  expect(restored).toContain('user_pref("media.autoplay.default", 0);');
+  expect(restored).not.toContain('user_pref("permissions.default.image", 2);');
+  expect(restored).not.toContain('user_pref("media.autoplay.default", 5);');
+  expect(mergeUserJs(restored, null)).toBe(restored);
+});
+
 test("buildRuyipageLaunchArgs matches the Firefox 161 contract", () => {
   const args = buildRuyipageLaunchArgs({
     userDataDir: "/tmp/p",
