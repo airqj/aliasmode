@@ -16,7 +16,7 @@
 
 import net from "node:net";
 import { openSocks5Tunnel } from "./geoip.ts";
-import { detectSystemProxy, isLoopbackHost, matchesBypass, recheckSystemProxy, type SystemProxy } from "./system-proxy.ts";
+import { detectSystemProxy, isLoopbackHost, isPrivateHost, matchesBypass, recheckSystemProxy, type SystemProxy } from "./system-proxy.ts";
 import type { ProxySpec } from "./types.ts";
 
 export interface UpstreamProxy {
@@ -135,13 +135,14 @@ async function dialUpstream(
     client.once("close", () => socket.destroy());
   };
   const hop = detect();
-  if (!hop || isLoopbackHost(up.host) || matchesBypass(up.host, hop.bypass)) return tcpConnect(up.host, up.port, onSocket, timeoutMs);
+  if (!hop || isLoopbackHost(up.host) || isPrivateHost(up.host) || matchesBypass(up.host, hop.bypass)) return tcpConnect(up.host, up.port, onSocket, timeoutMs);
   const key = `${up.host.toLowerCase()}:${up.port}`;
   if (!chained.has(key)) {
     try {
       const socket = await tcpConnect(up.host, up.port, onSocket, DIRECT_DIAL_TIMEOUT_MS);
       // A reset or a close before the first answer byte is how a filtered network often fails.
-      const unanswered = () => { if (socket.bytesRead === 0) chained.add(key); };
+      // Skip when the browser/caller itself already closed the client socket.
+      const unanswered = () => { if (!client.destroyed && socket.bytesRead === 0) chained.add(key); };
       socket.once("error", unanswered);
       socket.once("end", unanswered);
       return socket;

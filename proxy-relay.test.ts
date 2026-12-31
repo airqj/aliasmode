@@ -464,7 +464,7 @@ test("a loopback or bypass-listed upstream never goes through the proxy software
 
 const lanAddress = Object.values(networkInterfaces()).flat().find((entry) => entry?.family === "IPv4" && !entry.internal)?.address;
 
-test.skipIf(!lanAddress)("an upstream that answers directly stays direct; one that hangs up unanswered moves to the proxy software", async () => {
+test.skipIf(!lanAddress)("a private LAN upstream never moves to the proxy software even when unanswered", async () => {
   const up = await fakeUpstream(true, "hi", "0.0.0.0");
   const hop = await fakeProxySoftware(up.port);
   const direct = await startProxyRelay(
@@ -474,7 +474,7 @@ test.skipIf(!lanAddress)("an upstream that answers directly stays direct; one th
   expect(await clientExchange(direct.port, CONNECT_EXAMPLE, undefined, "ping")).toContain("ping");
   expect(hop.heads()).toEqual([]);
 
-  // Accepts the connection and closes it without an answer, as a filtered network does.
+  // Accepts the connection and closes it without an answer: private/LAN hosts must stay direct.
   const filtered = net.createServer((sock) => sock.destroy());
   await new Promise<void>((resolve) => filtered.listen(0, "0.0.0.0", resolve));
   const relay = await startProxyRelay(
@@ -482,8 +482,8 @@ test.skipIf(!lanAddress)("an upstream that answers directly stays direct; one th
     { detectSystemProxy: () => hop.proxy },
   );
   expect(await clientExchange(relay.port, CONNECT_EXAMPLE)).toBe("");
-  expect(await clientExchange(relay.port, CONNECT_EXAMPLE, undefined, "ping")).toContain("ping");
-  expect(hop.heads()).toHaveLength(1);
+  expect(await clientExchange(relay.port, CONNECT_EXAMPLE)).toBe("");
+  expect(hop.heads()).toEqual([]);
   direct.close();
   relay.close();
   filtered.close();

@@ -2,12 +2,35 @@ import { expect, test } from "bun:test";
 import {
   createSystemProxyFetch,
   isLoopbackHost,
+  isPrivateHost,
   matchesBypass,
   normalizeProxyAddress,
   parseWindowsProxySettings,
   runCurlDirectFirst,
   systemProxyCurlArgs,
 } from "./system-proxy.ts";
+
+test("isPrivateHost matches RFC1918, CGNAT/overlay, loopback, link-local, and IPv6 ULA", () => {
+  for (const host of [
+    "10.120.0.2",
+    "10.0.0.1",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.1.1",
+    "100.64.0.1",
+    "100.127.255.254",
+    "169.254.1.1",
+    "127.0.0.1",
+    "::ffff:10.120.0.2",
+    "[fd00::1]",
+    "[fe80::1]",
+  ]) {
+    expect(isPrivateHost(host)).toBe(true);
+  }
+  for (const host of ["1.1.1.1", "8.8.8.8", "172.15.0.1", "172.32.0.1", "100.63.0.1", "100.128.0.1", "proxy.example", "10.999.0.1"]) {
+    expect(isPrivateHost(host)).toBe(false);
+  }
+});
 
 test("system proxy normalization accepts URLs and Windows per-protocol values", () => {
   expect(normalizeProxyAddress(" http://proxy.example:8080 ")).toEqual({ host: "proxy.example", port: 8080 });

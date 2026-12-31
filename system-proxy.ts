@@ -50,6 +50,26 @@ export function isLoopbackHost(host: string): boolean {
   return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
 }
 
+/** True for RFC1918, CGNAT/overlay (100.64/10), loopback (127/8), link-local IPv4, and IPv6 ULA/link-local literals. */
+export function isPrivateHost(host: string): boolean {
+  let normalized = host.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (!normalized) return false;
+  if (normalized.startsWith("::ffff:")) normalized = normalized.slice(7);
+  const v4 = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const octets = v4.slice(1).map(Number);
+    if (octets.some((n) => n > 255)) return false;
+    const [a, b] = octets as [number, number, number, number];
+    return a === 10
+      || a === 127
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 100 && b >= 64 && b <= 127)
+      || (a === 169 && b === 254);
+  }
+  return /^(fc|fd)[0-9a-f]{2}:/.test(normalized) || /^fe[89ab][0-9a-f]:/.test(normalized);
+}
+
 export function parseWindowsProxySettings(output: string): {
   enabled: boolean;
   proxy: string | null;
