@@ -69,6 +69,7 @@ import {
 } from "./firefox-fonts.ts";
 import { renameWhenUnlocked, sha256FileCached, windowsSystemTool } from "./browser-install.ts";
 import { chromiumTextBucketArgs, chromiumTextCurveArgs, firefoxTextBucketPrefs, textBucket, writeTextBucketFontconfig } from "./real-variation.ts";
+import { WINDOWS_AUTOFILL_CHECKS } from "./chromium-features.ts";
 import type { EngineKind } from "./software-host.ts";
 import {
   ALIASMODE_CHROMIUM_EXECUTABLE_SHA256,
@@ -91,19 +92,17 @@ import {
 
 // Chromium ignores inline user:pass@ on --proxy-server. Rather than an MV3 extension answering
 // onAuthRequired (whose service worker can't answer reliably during a page-load burst), the browser
-// uses a loopback HTTP relay for authenticated HTTP and every SOCKS5 proxy. The relay injects HTTP
-// auth or performs SOCKS5 itself, so behavior does not depend on the packaged kernel's native SOCKS
-// patch level and proxy credentials never appear in the browser command line.
+// uses a loopback HTTP relay for every HTTP and SOCKS5 proxy. The relay injects HTTP auth or performs
+// SOCKS5 itself, so behavior does not depend on the packaged kernel's native SOCKS patch level and
+// proxy credentials never appear in the browser command line. It also reaches the proxy through this
+// computer's proxy software when a direct connection fails, as the proxy check does.
 /** Proxied profiles keep WebRTC on the proxy; direct ones stay on the default route (a system VPN). */
 function webRtcPolicy(profile: Profile): string {
   return profile.proxy ? "disable_non_proxied_udp" : "default_public_interface_only";
 }
 
 function needsProxyRelay(profile: Profile): boolean {
-  return !!profile.proxy && (
-    profile.proxy.type === "socks5"
-    || (profile.proxy.type === "http" && !!profile.proxy.user)
-  );
+  return profile.proxy?.type === "socks5" || profile.proxy?.type === "http";
 }
 
 const SEARCH_PROVIDER_BOOTSTRAP_REVISION = 2;
@@ -285,6 +284,7 @@ const PREFLIGHT_GUIDANCE = {
   profile_changed: "This profile's settings changed while it was opening. Open it again.",
   browser_unresponsive: "This profile's browser is still running but does not answer. Close the profile in AliasMode, then open it again.",
   firefox_unresponsive: "The Firefox browser stopped answering while the profile was opening. Open the profile again.",
+  browser_ended: "The browser closed right after it started. Antivirus or other security software may have stopped it. Allow AliasMode there, then open the profile again.",
   unexpected: "AliasMode could not open this profile because of an unexpected error. The app log names it in the line \"rejected before launch\".",
   cookie_key_unreadable: "AliasMode did not open this profile. This Windows account cannot read its saved cookies " +
     "(they were saved on another computer or Windows account, or before a Windows password reset), and opening it would delete them. " +
@@ -293,6 +293,10 @@ const PREFLIGHT_GUIDANCE = {
 } as const;
 
 const CANCELLED_START_GRACE_MS = 10_000;
+/** How long a start still waits for an answer after the browser's first process ended. */
+const EXITED_START_GRACE_MS = 15_000;
+/** The same after a clean exit: Chrome on Windows, run as administrator, goes on in a second process. */
+const HANDED_OVER_START_GRACE_MS = 60_000;
 
 type PreflightReason = keyof typeof PREFLIGHT_GUIDANCE;
 
@@ -314,7 +318,7 @@ export class BrowserLaunchError extends Error {
   }
 
   get guidance(): string | undefined {
-    return this.failure === "preflight" && this.preflightReason ? PREFLIGHT_GUIDANCE[this.preflightReason] : undefined;
+    return this.preflightReason ? PREFLIGHT_GUIDANCE[this.preflightReason] : undefined;
   }
 }
 
@@ -365,6 +369,8 @@ export interface SpawnedProcess {
    * Never rejects.
    */
   spawnFailed?: Promise<string | null>;
+  /** The exit code of a browser that ended, once it had time to answer from another process. */
+  ended?: Promise<number>;
 }
 
 export type SpawnFn = (binary: string, args: string[], env?: Record<string, string>) => SpawnedProcess;
@@ -1691,6 +1697,7 @@ export class Launcher {
       args.push("--enable-features=CertificateTransparencyAskBeforeEnabling,OnDeviceAiDefaultEnabled,"
         + "OnDeviceModelPerformanceParams:compatible_on_device_performance_classes/none");
       const features = ["DeviceBoundSessions", "EnableBoundSessionCredentials", "OnDeviceModelCpuBackend"];
+      if (this.hostPlatform === "win32") features.push(...WINDOWS_AUTOFILL_CHECKS);
       // Stock Chrome on a computer that draws in software no longer falls back to SwiftShader for pages:
       // on Linux it has no WebGL, on Windows it draws WebGL with Microsoft's Basic Render Driver. The
       // engine keeps that fallback, which leaves Windows without WebGL, unless this feature is off.
@@ -2859,6 +2866,9 @@ export class Launcher {
     // Read before spawn: Firefox replaces its session files soon after it starts.
     const sessionCookies = nativeSessionLoaded && !restoreLastSession ? firefoxSessionCookies(userDataDir) : [];
     writeFirefoxStartupPage(userDataDir, restoreLastSession);
+    // Another copy of the session is then written over this folder. A service worker that a site left
+    // here would answer the pages that write it: the site would see them, and the write would fail.
+    if (!nativeSessionLoaded) rmSync(join(userDataDir, "serviceworker.txt"), { force: true });
     this.syncFirefoxAddons(profile, userDataDir);
     // A macOS profile on an Intel Mac shows a card of that Mac's GPU vendor (firefoxLaunchConfig).
     const intelMac = this.hostPlatform === "darwin" && this.hostArch === "x64" && firefoxPersonaOs(profile) === "macos"
@@ -3668,6 +3678,8 @@ export class Launcher {
     if (!needsProxyRelay(profile)) return false;
     if (this.relays.has(profile.id)) return false;
     if (!launch.relayPort) {
+      // Older managers gave an HTTP proxy without a login to the browser itself.
+      if (profile.proxy!.type === "http" && !profile.proxy!.user) return false;
       throw new Error(`proxied survivor ${profile.id} predates the required relay; close it and reopen with the current manager`);
     }
     let relay: ProxyRelay;
@@ -4999,7 +5011,8 @@ export class Launcher {
     const url = `http://127.0.0.1:${port}/json/version`;
     // Latch a PROVEN spawn failure (see SpawnedProcess.spawnFailed). Held in an object
     // so the closure's write is visible to the loop below without narrowing games.
-    const spawn: { failure: string | null } = { failure: null };
+    const spawn: { failure: string | null; exitCode?: number } = { failure: null };
+    void proc?.ended?.then((code) => { spawn.exitCode = code; }, () => {});
     void proc?.spawnFailed?.then(
       (reason) => { if (reason) spawn.failure = reason; },
       () => {},
@@ -5020,6 +5033,10 @@ export class Launcher {
       // Checked AFTER the probe so a healthy browser always wins over a stale or
       // pessimistic spawner diagnostic; only an unreachable CDP fails on it. This turns
       // a mute timeout into an immediate safe launch category.
+      if (spawn.exitCode !== undefined) {
+        this.log(`port ${port}: the browser ended during its start (exit code ${spawn.exitCode})`);
+        throw new BrowserLaunchError("process_spawn", "browser_ended");
+      }
       if (spawn.failure) {
         throw new BrowserLaunchError("process_spawn");
       }
@@ -5870,6 +5887,11 @@ export const defaultSpawn: SpawnFn = (binary, args, env) => {
   return {
     pid: proc.pid,
     kill: () => proc.kill(),
+    // A browser that ends right after its start (security software, a missing library) never answers.
+    // Chrome can end its first process and go on in a second one, so that one gets time to answer.
+    ended: proc.exited.then((code) => new Promise<number>((resolve) => {
+      setTimeout(() => resolve(code), code === 0 ? HANDED_OVER_START_GRACE_MS : EXITED_START_GRACE_MS).unref?.();
+    })),
     ...(ownsGroup ? { processGroupId: proc.pid, rootStartTime: root.startTime } : {}),
   };
 };
